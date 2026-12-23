@@ -188,6 +188,24 @@ bool IsTargetValidForItemUse(uint32 itemID, Unit* target)
 
 bool RequiresItemToUse(const ItemPrototype* itemProto, PlayerbotAI* ai, Player* bot)
 {
+#ifdef MANGOSBOT_ZERO
+    // Combat potions must consume an inventory item, even when the general
+    // item cheat is enabled. Random bots already receive potions from InitPotions().
+    if (itemProto->IsPotion())
+        return true;
+
+    // Conjured direct healing items (healthstones) must also be consumed.
+    if (itemProto->IsConjuredConsumable())
+    {
+        for (const auto& spellData : itemProto->Spells)
+        {
+            const SpellEntry* spellInfo = sSpellTemplate.LookupEntry<SpellEntry>(spellData.SpellId);
+            if (spellInfo && IsSpellHaveEffect(spellInfo, SPELL_EFFECT_HEAL))
+                return true;
+        }
+    }
+#endif
+
     // If no item cheat
     if (!ai->HasCheat(BotCheatMask::item))
         return true;
@@ -684,6 +702,14 @@ bool UseAction::UseItemInternal(Player* requester, uint32 itemId, Unit* unit, Ga
                 spell->SetCastItem(itemUsed);
                 itemUsed->SetUsedInSpell(true);
             }
+#ifdef MANGOSBOT_ZERO
+            else if (ai->HasCheat(BotCheatMask::item))
+            {
+                // Let the core check and register the item's actual cooldown on cast.
+                // IsSpellReady() after Prepare() can be false due to a global cooldown.
+                spell->SetItemCooldownPrototype(proto);
+            }
+#endif
 
             // Stop the movement for casted items
             const bool isCastedSpell = spell->GetCastedTime() > 0 || IsChanneledSpell(spellInfo);
@@ -709,6 +735,7 @@ bool UseAction::UseItemInternal(Player* requester, uint32 itemId, Unit* unit, Ga
 
             if (successCast)
             {
+#ifndef MANGOSBOT_ZERO
                 if (itemUsed == nullptr && ai->HasCheat(BotCheatMask::item) && spell->GetCastTime() == 0)
                 {
                     if (!HasItemCooldown(itemId))
@@ -717,6 +744,7 @@ bool UseAction::UseItemInternal(Player* requester, uint32 itemId, Unit* unit, Ga
                         bot->AddCooldown(*spellInfo, proto, false);
                     }
                 }
+#endif
 
                 if (IsFood(proto) || IsDrink(proto))
                 {
@@ -1086,7 +1114,11 @@ bool UseAction::HasItemCooldown(uint32 itemId) const
         uint32 spellId = 0;
         for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
         {
+#ifdef MANGOSBOT_ZERO
+            if (proto->Spells[i].SpellTrigger != ITEM_SPELLTRIGGER_ON_USE && proto->Spells[i].SpellTrigger != ITEM_SPELLTRIGGER_ON_NO_DELAY_USE)
+#else
             if (proto->Spells[i].SpellTrigger != ITEM_SPELLTRIGGER_ON_USE)
+#endif
             {
                 continue;
             }
@@ -1249,7 +1281,7 @@ bool UseItemIdAction::isPossible()
     if (HasItemCooldown(itemId))
         return false;
 
-        if (!ai->HasCheat(BotCheatMask::item) && !bot->HasItemCount(itemId, 1))
+    if (RequiresItemToUse(proto, ai, bot) && !bot->HasItemCount(itemId, 1))
         return false;
 
 
