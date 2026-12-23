@@ -684,6 +684,14 @@ bool UseAction::UseItemInternal(Player* requester, uint32 itemId, Unit* unit, Ga
                 spell->SetCastItem(itemUsed);
                 itemUsed->SetUsedInSpell(true);
             }
+#ifdef MANGOSBOT_ZERO
+            else if (ai->HasCheat(BotCheatMask::item))
+            {
+                // Let the core check and register the item's actual cooldown on cast.
+                // IsSpellReady() after Prepare() can be false due to a global cooldown.
+                spell->SetItemCooldownPrototype(proto);
+            }
+#endif
 
             // Stop the movement for casted items
             const bool isCastedSpell = spell->GetCastedTime() > 0 || IsChanneledSpell(spellInfo);
@@ -709,6 +717,7 @@ bool UseAction::UseItemInternal(Player* requester, uint32 itemId, Unit* unit, Ga
 
             if (successCast)
             {
+#ifndef MANGOSBOT_ZERO
                 if (itemUsed == nullptr && ai->HasCheat(BotCheatMask::item) && spell->GetCastTime() == 0)
                 {
                     if (!HasItemCooldown(itemId))
@@ -717,6 +726,7 @@ bool UseAction::UseItemInternal(Player* requester, uint32 itemId, Unit* unit, Ga
                         bot->AddCooldown(*spellInfo, proto, false);
                     }
                 }
+#endif
 
                 if (IsFood(proto) || IsDrink(proto))
                 {
@@ -1086,7 +1096,11 @@ bool UseAction::HasItemCooldown(uint32 itemId) const
         uint32 spellId = 0;
         for (uint8 i = 0; i < MAX_ITEM_PROTO_SPELLS; ++i)
         {
+#ifdef MANGOSBOT_ZERO
+            if (proto->Spells[i].SpellTrigger != ITEM_SPELLTRIGGER_ON_USE && proto->Spells[i].SpellTrigger != ITEM_SPELLTRIGGER_ON_NO_DELAY_USE)
+#else
             if (proto->Spells[i].SpellTrigger != ITEM_SPELLTRIGGER_ON_USE)
+#endif
             {
                 continue;
             }
