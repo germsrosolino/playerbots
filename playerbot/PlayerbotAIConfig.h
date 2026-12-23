@@ -3,21 +3,18 @@
 #include "Config/Config.h"
 #include "Talentspec.h"
 #include "Globals/SharedDefines.h"
-#include "SystemConfig.h"
 #include <atomic>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <string>
 
 class Player;
 class PlayerbotMgr;
 class ChatHandler;
 
-#if PLATFORM == PLATFORM_WINDOWS
-inline std::string _D_AIPLAYERBOT_CONFIG = "aiplayerbot.conf";
-#else
-inline std::string _D_AIPLAYERBOT_CONFIG = SYSCONFDIR "aiplayerbot.conf";
-#endif
+// Define the config path outside the PCH dependency graph (SystemConfig.h includes revision.h).
+extern std::string _D_AIPLAYERBOT_CONFIG;
 
 enum class BotCheatMask : uint32
 {
