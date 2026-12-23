@@ -188,24 +188,6 @@ bool IsTargetValidForItemUse(uint32 itemID, Unit* target)
 
 bool RequiresItemToUse(const ItemPrototype* itemProto, PlayerbotAI* ai, Player* bot)
 {
-#ifdef MANGOSBOT_ZERO
-    // Combat potions must consume an inventory item, even when the general
-    // item cheat is enabled. Random bots already receive potions from InitPotions().
-    if (itemProto->IsPotion())
-        return true;
-
-    // Conjured direct healing items (healthstones) must also be consumed.
-    if (itemProto->IsConjuredConsumable())
-    {
-        for (const auto& spellData : itemProto->Spells)
-        {
-            const SpellEntry* spellInfo = sSpellTemplate.LookupEntry<SpellEntry>(spellData.SpellId);
-            if (spellInfo && IsSpellHaveEffect(spellInfo, SPELL_EFFECT_HEAL))
-                return true;
-        }
-    }
-#endif
-
     // If no item cheat
     if (!ai->HasCheat(BotCheatMask::item))
         return true;
@@ -1281,7 +1263,7 @@ bool UseItemIdAction::isPossible()
     if (HasItemCooldown(itemId))
         return false;
 
-    if (RequiresItemToUse(proto, ai, bot) && !bot->HasItemCount(itemId, 1))
+        if (!ai->HasCheat(BotCheatMask::item) && !bot->HasItemCount(itemId, 1))
         return false;
 
 
