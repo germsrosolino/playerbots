@@ -17,6 +17,13 @@
 #include "Entities/Vehicle.h"
 #endif
 #include "playerbot/strategy/generic/CombatStrategy.h"
+#ifdef MANGOSBOT_ZERO
+#include "DungeonPositioningSafety.h"
+#include "Groups/Group.h"
+#include "Grids/GridNotifiers.h"
+#include "Grids/GridNotifiersImpl.h"
+#include "Grids/CellImpl.h"
+#endif
 
 using namespace ai;
 
@@ -3649,6 +3656,421 @@ void MovementAction::WaitForReach(const Movement::PointsArray& path)
     WaitForReach(distance);
 }
 
+#ifdef MANGOSBOT_ZERO
+namespace
+{
+    constexpr float dungeonMoveLimit = 12.0f;
+    constexpr float dungeonAggroBuffer = 2.0f;
+
+    using DungeonPositioningSafety::Point;
+    using DungeonPositioningSafety::SegmentUnsafe;
+
+    Point ToSafetyPoint(const WorldPosition& p)
+    {
+        return {p.getX(), p.getY(), p.getZ()};
+    }
+
+    bool IsPartyUnit(Player* bot, Unit* unit)
+    {
+        if (!unit || !unit->IsAlive() || !bot->IsInMap(unit))
+            return false;
+        if (unit == bot || bot->GetGroup()->IsMember(unit->GetObjectGuid()))
+            return true;
+        Unit* owner = unit->GetMaster();
+        return owner && (owner == bot || bot->GetGroup()->IsMember(owner->GetObjectGuid()));
+    }
+
+    bool IsPartyEngaged(Player* bot, Unit* unit)
+    {
+        if (!unit->IsInCombat() && !unit->GetVictim())
+            return false;
+        if (IsPartyUnit(bot, unit->GetVictim()))
+            return true;
+        for (HostileReference* ref : unit->getThreatManager().getThreatList())
+            if (ref && IsPartyUnit(bot, ref->getTarget()))
+                return true;
+        return false;
+    }
+
+    Player* FindDungeonTank(PlayerbotAI* ai)
+    {
+        Player* bot = ai->GetBot();
+        Player* tank = nullptr;
+        float bestDistance = ai->GetRange("spell") + 10.0f;
+        for (GroupReference* ref = bot->GetGroup()->GetFirstMember(); ref; ref = ref->next())
+        {
+            Player* member = ref->getSource();
+            if (!member || member == bot || !member->IsAlive() || member->IsBeingTeleported() ||
+                !bot->IsInMap(member) || !PlayerbotAI::IsTank(member))
+                continue;
+            float distance = WorldPosition(bot).distance(WorldPosition(member));
+            if (distance < bestDistance)
+            {
+                tank = member;
+                bestDistance = distance;
+            }
+        }
+        return tank;
+    }
+
+    // Use the actual Vanilla auto-shot minimum instead of the normal
+    // flee strategy's fraction of the desired maximum spell range.
+    float DungeonShotMinimum(PlayerbotAI* ai, Unit* target)
+    {
+        Player* bot = ai->GetBot();
+        if (bot->getClass() != CLASS_HUNTER || !ai->HasStrategy("ranged", BotState::BOT_STATE_COMBAT))
+            return 0.0f;
+
+        float minRange = 0.0f;
+        if (!ai->GetSpellRange("auto shot", nullptr, &minRange) || minRange <= 0.0f)
+            return 0.0f;
+
+        // Playerbot GetSpellRange computes the ranged minimum against self.
+        // Match the core Spell::GetMinMaxRange target-specific melee reach.
+        return std::max(0.0f, minRange + bot->GetCombinedCombatReach(target, true, 0.0f) -
+            bot->GetCombinedCombatReach(bot, true, 0.0f));
+    }
+
+    bool HasCastingPosition(Player* bot, Unit* target, const WorldPosition& pos, float minRange, float maxRange)
+    {
+        if (!target || !bot->IsInMap(target) || pos.getMapId() != bot->GetMapId())
+            return false;
+        float squared = pos.sqDistance(WorldPosition(target));
+        return squared >= minRange * minRange && squared <= maxRange * maxRange &&
+            target->IsWithinLOS(pos.getX(), pos.getY(), pos.getZ() + bot->GetCollisionHeight(), true);
+    }
+
+    // Ask the navmesh for a normal path, then take at most a short prefix.
+    // The interpolated points are ON the navmesh path segments, not shortcuts.
+    // Stop at the first usable position instead of seeking maximum range.
+    std::vector<WorldPosition> BuildDungeonPath(Player* bot, const WorldPosition& destination,
+        Unit* target, float minRange, float maxRange, bool mustReachRange)
+    {
+        WorldPosition start(bot);
+        if (!destination.isValid() || destination.getMapId() != start.getMapId())
+            return {};
+
+        // Normal paths only for hunter spacing. Necessary spell reach may
+        // use a navmesh INCOMPLETE prefix (never a direct-path fallback) so
+        // a healer can make safe progress without reaching the exact target.
+        std::vector<WorldPosition> raw = destination.getPathStepFrom(start, bot, mustReachRange);
+        if (raw.size() < 2)
+            return {};
+
+        std::vector<WorldPosition> path{start};
+        float remaining = dungeonMoveLimit;
+        for (const WorldPosition& next : raw)
+        {
+            if (next.getMapId() != start.getMapId() || !next.isValid())
+                return {};
+            WorldPosition prev = path.back();
+            float length = prev.distance(next);
+            if (length < 0.01f)
+                continue;
+            float stepLength = std::min(length, remaining);
+            const unsigned steps = std::max(1u, static_cast<unsigned>(std::ceil(stepLength)));
+            for (unsigned i = 1; i <= steps; ++i)
+            {
+                float t = (stepLength / length) * (float(i) / steps);
+                Point p = DungeonPositioningSafety::Along(ToSafetyPoint(prev), ToSafetyPoint(next), t);
+                WorldPosition point(start.getMapId(), p.x, p.y, p.z);
+                path.push_back(point);
+                if (HasCastingPosition(bot, target, point, minRange, maxRange))
+                    return path;
+            }
+            remaining -= stepLength;
+            if (remaining <= 0.01f)
+                break;
+        }
+
+        if (mustReachRange)
+            return {};
+        return path;
+    }
+
+    struct DungeonDanger
+    {
+        Unit* unit;
+        WorldPosition centre;
+        float radius;
+    };
+
+    bool DungeonPathUnsafe(Player* bot, const std::vector<WorldPosition>& path, const DungeonDanger& danger)
+    {
+        const Point centre = ToSafetyPoint(danger.centre);
+        const Point start = ToSafetyPoint(path.front());
+        const Point offset = DungeonPositioningSafety::Subtract(start, centre);
+        auto visible = [bot, &danger](Point p)
+        {
+            return !danger.unit || danger.unit->IsWithinLOS(p.x, p.y, p.z + bot->GetCollisionHeight(), true);
+        };
+        bool escaping = DungeonPositioningSafety::Dot(offset, offset) <= danger.radius * danger.radius && visible(start);
+        for (size_t i = 1; i < path.size(); ++i)
+            if (SegmentUnsafe(ToSafetyPoint(path[i - 1]), ToSafetyPoint(path[i]), centre, danger.radius, escaping, visible))
+                return true;
+        return false;
+    }
+}
+#endif
+
+bool MovementAction::UsesDungeonCombatPositioning(PlayerbotAI* ai)
+{
+#ifdef MANGOSBOT_ZERO
+    Player* bot = ai->GetBot();
+    Group* group = bot->GetGroup();
+    if (!bot->IsInWorld() || !bot->IsAlive() || !bot->IsInCombat() ||
+        !ai->IsStateActive(BotState::BOT_STATE_COMBAT) || !group ||
+        group->IsRaidGroup() || group->GetMembersCount() < 2 || group->GetMembersCount() > 5 ||
+        !bot->GetMap()->IsDungeon() || bot->GetMap()->IsRaid() || bot->GetMap()->IsBattleGround() ||
+        bot->GetTransport() || bot->IsInWater() || sServerFacade.IsUnderwater(bot) ||
+        PlayerbotAI::IsTank(bot) || !(ai->IsRanged(bot) || PlayerbotAI::IsHeal(bot)))
+        return false;
+    Unit* enemy = ai->GetUnit(ai->GetAiObjectContext()->GetValue<ObjectGuid>("current target")->Get());
+    return !enemy || !enemy->IsPlayer();
+#else
+    return false;
+#endif
+}
+
+bool MovementAction::NeedsDungeonCombatSpacing(PlayerbotAI* ai, Unit* target)
+{
+#ifdef MANGOSBOT_ZERO
+    Player* bot = ai->GetBot();
+    if (!target || !target->IsCreature() || !target->IsAlive() || !bot->IsInMap(target) ||
+        ai->HasStrategy("stay", BotState::BOT_STATE_COMBAT) ||
+        ai->HasStrategy("follow", BotState::BOT_STATE_COMBAT) ||
+        ai->HasStrategy("guard", BotState::BOT_STATE_COMBAT) ||
+        ai->HasStrategy("wander", BotState::BOT_STATE_COMBAT))
+        return false;
+
+    const float minimum = DungeonShotMinimum(ai, target);
+    if (minimum > 0.0f && WorldPosition(bot).sqDistance(WorldPosition(target)) < minimum * minimum)
+        return true;
+
+    // The tank already controls the enemy: hold our usable cast position.
+    // If it targets us instead, prefer taking it to the tank, not kiting away.
+    if (target->GetVictim() == bot &&
+        bot->GetDistance(target, true, DIST_CALC_COMBAT_REACH) < ai->GetRange("spell") * 0.5f)
+    {
+        Player* tank = FindDungeonTank(ai);
+        return tank && WorldPosition(bot).distance(WorldPosition(tank)) > 4.0f;
+    }
+#endif
+    return false;
+}
+
+bool MovementAction::BeginDungeonCombatMove()
+{
+#ifdef MANGOSBOT_ZERO
+    if (!UsesDungeonCombatPositioning(ai) || !ai->CanMove() || ai->HasStrategy("stay", BotState::BOT_STATE_COMBAT) ||
+        bot->IsNonMeleeSpellCasted(true, false, true) || IsRiding(ai) ||
+        AI_VALUE2(bool, "has area debuff", "self target"))
+        return false;
+
+    LastMovement& lastMove = AI_VALUE(LastMovement&, "last movement");
+    const std::string priorEvent = lastMove.moveEvent.getSource();
+    if (!bot->IsStopped() && (priorEvent == "has area debuff" || priorEvent == "panic" || priorEvent == "outnumbered"))
+        return false; // Do not interrupt active emergency movement.
+    const time_t now = time(0);
+    if (lastMove.lastDungeonPositionTry == now)
+        return false; // Limit optional reposition pathfinding to once per second per bot.
+    lastMove.lastDungeonPositionTry = now;
+    return true;
+#else
+    return false;
+#endif
+}
+
+void MovementAction::TraceDungeonCombatMove(const char* result, Unit* blocker)
+{
+#ifdef MANGOSBOT_ZERO
+    if (!ai->HasStrategy("debug move", BotState::BOT_STATE_COMBAT))
+        return;
+    LastMovement& lastMove = AI_VALUE(LastMovement&, "last movement");
+    const time_t now = time(0);
+    if (lastMove.lastDungeonPositionLog && now - lastMove.lastDungeonPositionLog < 5)
+        return;
+    lastMove.lastDungeonPositionLog = now;
+    sLog.outString("[DungeonPosition] %s action=%s event=%s result=%s blocker=%s",
+        bot->GetName(), getName().c_str(), ai->GetLastEvent().getSource().c_str(), result,
+        blocker ? ChatHelper::formatWorldobject(blocker).c_str() : "none");
+#endif
+}
+
+bool MovementAction::MoveDungeonCombatPaths(const std::vector<std::vector<WorldPosition>>& paths)
+{
+#ifdef MANGOSBOT_ZERO
+    auto holdPosition = [this]()
+    {
+        // Stop and discard prior point/chase movement rather than letting an
+        // old route carry us on. BeginDungeonCombatMove excludes active
+        // emergency evasion and non-melee casting before we get here.
+        if (!bot->IsStopped() && !bot->IsNonMeleeSpellCasted(true, false, true))
+            ai->StopMoving();
+        LastMovement& lastMove = AI_VALUE(LastMovement&, "last movement");
+        lastMove.lastPath.clear();
+        lastMove.lastMoveShort = WorldPosition();
+        lastMove.lastFlee = 0;
+        lastMove.lastFleeTo = WorldPosition();
+        lastMove.lastFollow = nullptr;
+        lastMove.nextTeleport = 0;
+        return false;
+    };
+    if (std::none_of(paths.begin(), paths.end(), [](const std::vector<WorldPosition>& p) { return p.size() > 1; }))
+    {
+        TraceDungeonCombatMove("no-normal-path");
+        return holdPosition();
+    }
+
+    // One local grid scan per movement attempt, after the bounded candidates
+    // have been planned. Unlike possible attack targets, this includes idle
+    // packs and mobs currently hidden around corners of the path.
+    std::vector<DungeonDanger> dangers;
+    const float scanRange = bot->GetMap()->GetVisibilityDistance();
+    std::list<Unit*> nearby;
+    MaNGOS::AnyUnitInObjectRangeCheck check(bot, scanRange);
+    MaNGOS::UnitListSearcher<MaNGOS::AnyUnitInObjectRangeCheck> searcher(nearby, check);
+    Cell::VisitAllObjects(bot, searcher, scanRange);
+    const WorldPosition start(bot);
+
+    for (Unit* unit : nearby)
+    {
+        if (!unit || !unit->IsCreature() || !unit->IsAlive() || !bot->IsInMap(unit) ||
+            !unit->CanAttack(bot) ||
+            !(sServerFacade.IsHostileTo(unit, bot) || unit->CanAttackOnSight(bot)) ||
+            IsPartyEngaged(bot, unit))
+            continue;
+        const float aggro = unit->GetAttackDistance(bot);
+        if (aggro <= 0.0f)
+            continue;
+        const float radius = aggro + dungeonAggroBuffer + bot->GetObjectBoundingRadius() + unit->GetObjectBoundingRadius();
+        WorldPosition centre(unit);
+        if (start.sqDistance(centre) <= (radius + dungeonMoveLimit) * (radius + dungeonMoveLimit))
+            dangers.push_back({unit, centre, radius});
+    }
+    for (const HazardPosition& hazard : AI_VALUE(std::list<HazardPosition>, "hazards"))
+        if (hazard.first.getMapId() == bot->GetMapId())
+            dangers.push_back({nullptr, hazard.first, hazard.second});
+
+    for (const auto& path : paths)
+    {
+        if (path.size() < 2 || path.front().sqDistance(start) > 0.25f ||
+            !path.back().isValid())
+            continue;
+        const float length = start.getPathLength(path);
+        if (length < 0.25f || length > dungeonMoveLimit + 0.1f)
+            continue;
+
+        bool safe = true;
+        for (const DungeonDanger& danger : dangers)
+        {
+            if (DungeonPathUnsafe(bot, path, danger))
+            {
+                TraceDungeonCombatMove("unsafe-path", danger.unit);
+                safe = false;
+                break;
+            }
+        }
+        if (!safe)
+            continue;
+
+        // Dispatch precisely the route just checked. MoveTo2/MovePoint and
+        // raw MoveChase may recalculate an unguarded route.
+        if (!ai->CanMove() || bot->IsNonMeleeSpellCasted(true, false, true))
+            return false;
+        LastMovement& lastMove = AI_VALUE(LastMovement&, "last movement");
+        lastMove.lastPath.clear();
+        lastMove.lastMoveShort = WorldPosition();
+        lastMove.lastFollow = nullptr;
+        lastMove.lastFlee = 0;
+        lastMove.lastFleeTo = WorldPosition();
+        lastMove.nextTeleport = 0;
+        lastMove.moveEvent = ai->GetLastEvent();
+
+        UpdateMovementState();
+        bot->HandleEmoteState(0);
+        if (!bot->IsStandState())
+            bot->SetStandState(UNIT_STAND_STATE_STAND);
+        MotionMaster& mm = *bot->GetMotionMaster();
+        mm.Clear(false, true);
+        std::vector<G3D::Vector3> points = WorldPosition().toPointsArray(path);
+        mm.MovePath(points, FORCED_MOVEMENT_RUN, false, false);
+        ClearIdleState();
+        WaitForReach(length);
+        TraceDungeonCombatMove("moving");
+        return true;
+    }
+
+    TraceDungeonCombatMove("hold-position");
+    return holdPosition(); // Never fall through to unchecked point/chase movement.
+#else
+    return false;
+#endif
+}
+
+bool MovementAction::DungeonCombatSpacing(Unit* target)
+{
+#ifdef MANGOSBOT_ZERO
+    if (!NeedsDungeonCombatSpacing(ai, target) || !BeginDungeonCombatMove())
+        return false;
+
+    WorldPosition start(bot);
+    std::vector<std::vector<WorldPosition>> paths;
+    if (target->GetVictim() == bot)
+    {
+        if (Player* tank = FindDungeonTank(ai))
+        {
+            if (start.distance(WorldPosition(tank)) > 4.0f)
+                paths.push_back(BuildDungeonPath(bot, WorldPosition(tank), tank, 0.0f, 3.0f, false));
+        }
+    }
+
+    const float minimum = DungeonShotMinimum(ai, target);
+    const float distance = start.distance(WorldPosition(target));
+    if (minimum > 0.0f && distance < minimum)
+    {
+        const float angle = target->GetAngle(bot);
+        const float step = std::max(3.0f, std::min(10.0f, minimum + 2.0f - distance));
+        float maxRange = ai->GetRange("shoot");
+        ai->GetSpellRange("auto shot", &maxRange);
+        maxRange += bot->GetCombinedCombatReach(target, false);
+        const float offsets[] = {0.0f, M_PI_F / 4.0f, -M_PI_F / 4.0f};
+        for (float offset : offsets)
+        {
+            float x = start.getX() + std::cos(angle + offset) * step;
+            float y = start.getY() + std::sin(angle + offset) * step;
+            float z = start.getZ();
+            bot->UpdateAllowedPositionZ(x, y, z);
+            paths.push_back(BuildDungeonPath(bot, WorldPosition(bot->GetMapId(), x, y, z),
+                target, minimum + 0.5f, maxRange, true));
+        }
+    }
+    return MoveDungeonCombatPaths(paths);
+#else
+    return false;
+#endif
+}
+
+bool MovementAction::ReachDungeonCastPosition(Unit* target, float range)
+{
+#ifdef MANGOSBOT_ZERO
+    if (!target || !bot->IsInMap(target) ||
+        (bot->IsWithinLOSInMap(target, true) && bot->GetDistance(target, true, DIST_CALC_COMBAT_REACH) <= range) ||
+        !BeginDungeonCombatMove())
+        return false;
+
+    const float maxRange = std::max(0.0f, range + bot->GetCombinedCombatReach(target, false) -
+        sPlayerbotAIConfig.contactDistance);
+    // The hunter's dead zone is handled by DungeonCombatSpacing, not
+    // generic spell reach (some hostile abilities have no minimum range).
+    std::vector<std::vector<WorldPosition>> paths;
+    paths.push_back(BuildDungeonPath(bot, WorldPosition(target), target, 0.0f, maxRange, false));
+    return MoveDungeonCombatPaths(paths);
+#else
+    return false;
+#endif
+}
+
 bool MovementAction::Flee(Unit *target)
 {
     Player* master = GetMaster();
@@ -4057,7 +4479,14 @@ bool MovementAction::GeneratePathAvoidingHazards(std::vector<WorldPosition>& mov
 
 bool FleeAction::Execute(Event& event)
 {
-    return Flee(ai->GetUnit(AI_VALUE(ObjectGuid, "current target")));
+    Unit* target = ai->GetUnit(AI_VALUE(ObjectGuid, "current target"));
+    // The same action is also used for panic, outnumbered, AoE and
+    // explicit commands. Do not change any of those emergency behaviors.
+    if (UsesDungeonCombatPositioning(ai) &&
+        (event.getSource() == "enemy too close for spell" || event.getSource() == "enemy too close for shoot"))
+        return DungeonCombatSpacing(target);
+
+    return Flee(target);
 }
 
 bool FleeWithPetAction::Execute(Event& event)

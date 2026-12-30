@@ -66,6 +66,8 @@ namespace ai
             boardSpot = other.boardSpot;
             boardSpotStop = other.boardSpotStop;
             ride = other.ride;
+            lastDungeonPositionTry = other.lastDungeonPositionTry;
+            lastDungeonPositionLog = other.lastDungeonPositionLog;
             rideTotalMs = other.rideTotalMs;
             lastRideEntry = other.lastRideEntry;
             lastPath = other.lastPath;
@@ -90,6 +92,8 @@ namespace ai
             rideTotalMs = 0;
             lastRideEntry = 0;
             lastFlee = 0;
+            lastDungeonPositionTry = 0;
+            lastDungeonPositionLog = 0;
             lastMoveShort = WorldPosition();
             lastFleeTo = WorldPosition();
             nextTeleport = 0;
@@ -119,6 +123,8 @@ namespace ai
         uint32 rideTotalMs;
         uint32 lastRideEntry;
         time_t lastFlee;
+        time_t lastDungeonPositionTry;
+        time_t lastDungeonPositionLog;
         WorldPosition lastFleeTo;
         TravelPath lastPath;
         WorldPosition lastMoveShort;

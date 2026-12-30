@@ -5,6 +5,7 @@
 #include "playerbot/strategy/generic/CombatStrategy.h"
 #include "playerbot/strategy/values/PossibleAttackTargetsValue.h"
 #include "playerbot/strategy/values/Formations.h"
+#include "playerbot/strategy/actions/MovementActions.h"
 
 namespace ai
 {
@@ -23,6 +24,9 @@ namespace ai
             Unit* target = ai->GetUnit(AI_VALUE(ObjectGuid, "current target"));
             if (target)
             {
+                if (MovementAction::UsesDungeonCombatPositioning(ai))
+                    return MovementAction::NeedsDungeonCombatSpacing(ai, target);
+
                 const bool canMove = !PossibleAttackTargetsValue::HasBreakableCC(target, bot) && !PossibleAttackTargetsValue::HasUnBreakableCC(target, bot);
 
                 // Don't move if the target is targeting you and you can't add distance between you and the target (how fast bot runs)
@@ -100,6 +104,9 @@ namespace ai
             Unit* target = ai->GetUnit(AI_VALUE(ObjectGuid, "current target"));
             if (target)
             {
+                if (MovementAction::UsesDungeonCombatPositioning(ai))
+                    return MovementAction::NeedsDungeonCombatSpacing(ai, target);
+
                 // Don't move if the target is targeting you and you can't add distance between you and the target
                 if (target->GetTarget() == bot && !target->IsRooted() && target->GetSpeedInMotion() > (bot->GetSpeedInMotion() * 0.65))
                 {

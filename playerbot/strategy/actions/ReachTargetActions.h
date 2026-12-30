@@ -67,6 +67,24 @@ namespace ai
                     ai->TellPlayerNoFacing(GetMaster(), out);
                 }
                 
+                // Spell/Heal movement must use the route we actually validated;
+                // do not feed a rejected optional move into the legacy chase or
+                // increment unreachable-target failures when holding safely.
+                if (range > ATTACK_DISTANCE && getName() != "reach pull" &&
+                    (isFriend || target->IsCreature()) && UsesDungeonCombatPositioning(ai))
+                {
+                    bool meleeSpell = false;
+                    if (!spellName.empty())
+                    {
+                        const uint32 spellId = AI_VALUE2(uint32, "spell id", spellName);
+                        const SpellEntry* spell = sServerFacade.LookupSpellInfo(spellId);
+                        const SpellRangeEntry* spellRange = spell ? sServerFacade.LookupSpellRangeEntry(spell->rangeIndex) : nullptr;
+                        meleeSpell = spellRange && (spellRange->Flags & SPELL_RANGE_FLAG_MELEE);
+                    }
+                    if (!meleeSpell)
+                        return ReachDungeonCastPosition(target, range);
+                }
+
                 bool moved;
                 if (inLos && isFriend && (range <= ai->GetRange("follow")))
                 {

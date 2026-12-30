@@ -17,6 +17,10 @@ namespace ai
         virtual bool IsMovement() override { return true; }
 
         static bool MinimalMove(PlayerbotAI* ai);
+
+        // Optional spacing and spell reach, only in grouped Classic dungeons.
+        static bool UsesDungeonCombatPositioning(PlayerbotAI* ai);
+        static bool NeedsDungeonCombatSpacing(PlayerbotAI* ai, Unit* target);
         static bool UseTransport(PlayerbotAI* ai, uint32 entry, WorldPosition dockPosition, WorldPosition exitPosition, bool doTeleport, const char* caller = nullptr, bool* approaching = nullptr);
         static bool MoveOnTransport(PlayerbotAI* ai, GenericTransport* transport, bool doTeleport, WorldPosition dockPosition = WorldPosition(), WorldPosition exitPosition = WorldPosition(), const char* caller = nullptr);
         static bool MoveOffTransport(PlayerbotAI* ai, WorldPosition exitPos, bool doTeleport, WorldPosition dockPosition = WorldPosition());
@@ -81,6 +85,11 @@ namespace ai
         bool IsMovingAllowed(Unit* target);
         bool IsMovingAllowed(uint32 mapId, float x, float y, float z);
         bool Flee(Unit *target);
+        bool DungeonCombatSpacing(Unit* target);
+        bool ReachDungeonCastPosition(Unit* target, float range);
+        bool MoveDungeonCombatPaths(const std::vector<std::vector<WorldPosition>>& paths);
+        bool BeginDungeonCombatMove();
+        void TraceDungeonCombatMove(const char* result, Unit* blocker = nullptr);
         void ClearIdleState();
         void UpdateMovementState();
 
