@@ -1,4 +1,9 @@
 #include "MemoryMonitor.h"
+#include "LinuxMemorySample.h"
+#if __has_include("Diagnostics/RealmMemoryLedger.h")
+#include "Diagnostics/RealmMemoryLedger.h"
+#define REALM_MEMORY_LEDGER_AVAILABLE 1
+#endif
 #include <iostream>     // std::cout, std::ios
 #include <sstream>
 #include <time.h>
@@ -59,10 +64,23 @@ void MemoryMonitor::Count(ObjectCounterType type, int delta)
 
 long long MemoryMonitor::GetCount(ObjectCounterType type) const
 {
-    if (type >= 0 && type < OBJECT_COUNTER_COUNT)
-        return objectCounters[type].load(std::memory_order_relaxed);
-
-    return 0;
+    if (type < 0 || type >= OBJECT_COUNTER_COUNT)
+        return 0;
+#if defined(REALM_MEMORY_LEDGER_AVAILABLE)
+    // Core lifetime hooks are authoritative; legacy counters are not wired on Classic.
+    switch (type)
+    {
+        case OBJECT_COUNTER_CREATURE_GENERIC: return RealmMemory::CountOf(RealmMemory::CreatureGeneric);
+        case OBJECT_COUNTER_CREATURE_PET: return RealmMemory::CountOf(RealmMemory::CreaturePet);
+        case OBJECT_COUNTER_CREATURE_TOTEM: return RealmMemory::CountOf(RealmMemory::CreatureTotem);
+        case OBJECT_COUNTER_CREATURE_TEMP_SUMMON: return RealmMemory::CountOf(RealmMemory::CreatureTempSummon);
+        case OBJECT_COUNTER_GAMEOBJECT: return RealmMemory::CountOf(RealmMemory::GameObject);
+        case OBJECT_COUNTER_GRIDMAP: return RealmMemory::CountOf(RealmMemory::GridMap);
+        default: return 0;
+    }
+#else
+    return objectCounters[type].load(std::memory_order_relaxed);
+#endif
 }
 
 uint64 MemoryMonitor::GetPrivateUsage() const
@@ -79,6 +97,7 @@ uint64 MemoryMonitor::GetPrivateUsage() const
 void MemoryMonitor::SampleDiagnostics()
 {
     std::string logsDir = sConfig.GetStringDefault("LogsDir");
+    LogHealth(logsDir + "/" + "memory-health.csv");
 
     sHeapWatch.SampleIfNeeded(logsDir + "/" + "heap.csv",
         sConfig.GetIntDefault("Playerbots.HeapWatchIntervalSec", 60),
@@ -88,6 +107,88 @@ void MemoryMonitor::SampleDiagnostics()
         sAllocWatch.StartIfNeeded(logsDir + "/" + "alloc_sites.csv",
             sConfig.GetIntDefault("Playerbots.AllocWatchIntervalSec", 300),
             sConfig.GetIntDefault("Playerbots.AllocWatchSampleRate", 256));
+}
+
+std::list<std::string> MemoryMonitor::HealthSummary() const
+{
+    std::list<std::string> messages;
+#if defined(__linux__)
+    const auto heap = ai::LinuxMemorySample::Read();
+    std::ostringstream out;
+    out << "mem linux KiB: rss=" << heap.rssKiB << " anon=" << heap.anonKiB
+        << " file=" << heap.fileKiB << " swap=" << heap.swapKiB;
+    messages.push_back(out.str());
+
+    out.str("");
+    out << "mem allocator bytes: arena=" << heap.heapArenaBytes
+        << " used=" << heap.heapUsedBytes << " free=" << heap.heapFreeBytes
+        << " mmap=" << heap.heapMmapBytes;
+    messages.push_back(out.str());
+#endif
+#if defined(REALM_MEMORY_LEDGER_AVAILABLE)
+    const auto tiles = RealmMemory::Tiles().Snapshot();
+    std::ostringstream nav;
+    nav << "mem tile payload: tiles=" << tiles.tiles << " bytes=" << tiles.bytes
+        << " noTerrainTiles=" << tiles.noTerrainTiles
+        << " noTerrainBytes=" << tiles.noTerrainBytes << " terrainGrids=" << tiles.terrainGrids;
+    messages.push_back(nav.str());
+#endif
+    return messages;
+}
+
+void MemoryMonitor::LogHealth(std::string const& filename)
+{
+#if defined(__linux__) || defined(REALM_MEMORY_LEDGER_AVAILABLE)
+    // Invoked on the random-bot manager update path, not per bot.
+    static auto nextSample = std::chrono::steady_clock::time_point::min();
+    static bool headerWritten = false;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < nextSample)
+        return;
+    nextSample = now + std::chrono::seconds(60);
+
+    const auto heap = ai::LinuxMemorySample::Read();
+    int64_t tiles = -1, tileBytes = -1, noTerrainTiles = -1, noTerrainBytes = -1, terrainGrids = -1;
+#if defined(REALM_MEMORY_LEDGER_AVAILABLE)
+    const auto snapshot = RealmMemory::Tiles().Snapshot();
+    tiles = snapshot.tiles;
+    tileBytes = snapshot.bytes;
+    noTerrainTiles = snapshot.noTerrainTiles;
+    noTerrainBytes = snapshot.noTerrainBytes;
+    terrainGrids = snapshot.terrainGrids;
+#endif
+    FILE* file = std::fopen(filename.c_str(), headerWritten ? "a" : "w");
+    if (!file)
+    {
+        sLog.outError("Memory health telemetry: cannot open %s", filename.c_str());
+        return;
+    }
+
+    std::ostringstream row;
+    if (!headerWritten)
+        row << "unix_s,uptime_ms,onlinebots,rss_kib,anon_kib,file_kib,swap_kib,heap_arena_bytes,heap_used_bytes,heap_free_bytes,heap_mmap_bytes,mmap_tiles,mmap_tile_bytes,mmap_no_terrain_tiles,mmap_no_terrain_bytes,terrain_grids,creature_generic,creature_pet,creature_totem,creature_temp_summon,gameobject,gridmap\n";
+
+    row << std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch()).count()
+        << ',' << std::chrono::duration_cast<std::chrono::milliseconds>(
+               now.time_since_epoch() - GetApplicationStartTime().time_since_epoch()).count()
+        << ',' << sRandomPlayerbotMgr.GetPlayerbotsAmount()
+        << ',' << heap.rssKiB << ',' << heap.anonKiB << ',' << heap.fileKiB << ',' << heap.swapKiB
+        << ',' << heap.heapArenaBytes << ',' << heap.heapUsedBytes << ',' << heap.heapFreeBytes << ',' << heap.heapMmapBytes
+        << ',' << tiles << ',' << tileBytes << ',' << noTerrainTiles << ',' << noTerrainBytes << ',' << terrainGrids;
+    for (int i = 0; i < OBJECT_COUNTER_COUNT; ++i)
+        row << ',' << GetCount(static_cast<ObjectCounterType>(i));
+    row << '\n';
+
+    const bool written = std::fputs(row.str().c_str(), file) >= 0;
+    const bool closed = std::fclose(file) == 0;
+    if (written && closed)
+        headerWritten = true;
+    else
+        sLog.outError("Memory health telemetry: failed writing %s", filename.c_str());
+#else
+    (void)filename;
+#endif
 }
 
 void MemoryMonitor::Print()
@@ -161,7 +262,7 @@ void MemoryMonitor::LogCount(std::string filename)
     };
 
     for (int i = 0; i < OBJECT_COUNTER_COUNT; ++i)
-        counts << ";" << counterNames[i] << "=" << objectCounters[i].load(std::memory_order_relaxed);
+        counts << ";" << counterNames[i] << "=" << GetCount(static_cast<ObjectCounterType>(i));
 
     out << std::to_string(static_cast<uint32>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch() - GetApplicationStartTime().time_since_epoch()).count()));
 

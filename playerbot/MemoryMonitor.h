@@ -58,8 +58,10 @@ class MemoryMonitor
         void DumpStacks(std::string filename);
         void LogCount(std::string filename);
         void SampleDiagnostics();
+        std::list<std::string> HealthSummary() const;
 	private:
         void BrowseTo(FILE* file);
+        void LogHealth(std::string const& filename);
         std::unordered_map<std::thread::id, std::map<std::string, int>> objectnumbers;
         std::list<std::map<std::string, int >> objectnumbersHist;
         std::unordered_map < std::thread::id, std::unordered_map<std::string, std::unordered_map<uint64_t,std::pair<std::string,time_t>>>> adds, rems;

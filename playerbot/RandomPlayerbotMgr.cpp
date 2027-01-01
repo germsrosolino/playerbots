@@ -5623,10 +5623,10 @@ std::list<std::string> RandomPlayerbotMgr::HandleConsoleMem(std::string param)
         << " gridmap=" << sMemoryMonitor.GetCount(OBJECT_COUNTER_GRIDMAP);
     messages.push_back(out.str());
 
+#if PLATFORM == PLATFORM_WINDOWS
     uint64 privateBytes = sMemoryMonitor.GetPrivateUsage();
     uint32 regions = 0;
     uint64 regionBytes = 0;
-#if PLATFORM == PLATFORM_WINDOWS
     SYSTEM_INFO systemInfo;
     GetSystemInfo(&systemInfo);
     uintptr_t address = (uintptr_t)systemInfo.lpMinimumApplicationAddress;
@@ -5647,11 +5647,15 @@ std::list<std::string> RandomPlayerbotMgr::HandleConsoleMem(std::string param)
     }
 #endif
 
+#if PLATFORM == PLATFORM_WINDOWS
     out.str("");
     out << "mem heap: private=" << (privateBytes / 1048576) << "MB regions=" << regions
         << " regionMB=" << (regionBytes / 1048576)
         << " avgRegionKB=" << (regions ? (regionBytes / regions / 1024) : 0);
     messages.push_back(out.str());
+#endif
+    const auto health = sMemoryMonitor.HealthSummary();
+    messages.insert(messages.end(), health.begin(), health.end());
 
     MMAP::MMapManager* mmapManager = MMAP::MMapFactory::createOrGetMMapManager();
     VMAP::VMapManager2* vmapManager = dynamic_cast<VMAP::VMapManager2*>(VMAP::VMapFactory::createOrGetVMapManager());
