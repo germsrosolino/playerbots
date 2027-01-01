@@ -19,6 +19,7 @@
 #include "playerbot/strategy/generic/CombatStrategy.h"
 #ifdef MANGOSBOT_ZERO
 #include "DungeonPositioningSafety.h"
+#include "playerbot/DungeonRun.h"
 #include "Groups/Group.h"
 #include "Grids/GridNotifiers.h"
 #include "Grids/GridNotifiersImpl.h"
@@ -289,7 +290,7 @@ bool MovementAction::isPossible()
 
 bool MovementAction::isUseful()
 {
-    return !ai->HasStrategy("stay", ai->GetState());
+    return DungeonRun::ControlsMovement(ai) || !ai->HasStrategy("stay", ai->GetState());
 }
 
 bool MovementAction::MoveNear(uint32 mapId, float x, float y, float z, float distance)
@@ -3837,10 +3838,10 @@ bool MovementAction::NeedsDungeonCombatSpacing(PlayerbotAI* ai, Unit* target)
 #ifdef MANGOSBOT_ZERO
     Player* bot = ai->GetBot();
     if (!target || !target->IsCreature() || !target->IsAlive() || !bot->IsInMap(target) ||
-        ai->HasStrategy("stay", BotState::BOT_STATE_COMBAT) ||
+        (!DungeonRun::ControlsMovement(ai) && (ai->HasStrategy("stay", BotState::BOT_STATE_COMBAT) ||
         ai->HasStrategy("follow", BotState::BOT_STATE_COMBAT) ||
         ai->HasStrategy("guard", BotState::BOT_STATE_COMBAT) ||
-        ai->HasStrategy("wander", BotState::BOT_STATE_COMBAT))
+        ai->HasStrategy("wander", BotState::BOT_STATE_COMBAT))))
         return false;
 
     const float minimum = DungeonShotMinimum(ai, target);
@@ -3862,7 +3863,7 @@ bool MovementAction::NeedsDungeonCombatSpacing(PlayerbotAI* ai, Unit* target)
 bool MovementAction::BeginDungeonCombatMove()
 {
 #ifdef MANGOSBOT_ZERO
-    if (!UsesDungeonCombatPositioning(ai) || !ai->CanMove() || ai->HasStrategy("stay", BotState::BOT_STATE_COMBAT) ||
+    if (!UsesDungeonCombatPositioning(ai) || !ai->CanMove() || (!DungeonRun::ControlsMovement(ai) && ai->HasStrategy("stay", BotState::BOT_STATE_COMBAT)) ||
         bot->IsNonMeleeSpellCasted(true, false, true) || IsRiding(ai) ||
         AI_VALUE2(bool, "has area debuff", "self target"))
         return false;

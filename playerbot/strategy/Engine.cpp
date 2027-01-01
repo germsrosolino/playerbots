@@ -6,6 +6,7 @@
 #include "Engine.h"
 #include "playerbot/PlayerbotAIConfig.h"
 #include "playerbot/PerformanceMonitor.h"
+#include "playerbot/DungeonRun.h"
 
 #ifdef BUILD_ELUNA
 #include "LuaEngine/LuaEngine.h"
@@ -194,7 +195,7 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
             else
             {
                 bool isUseful = false;
-                if (!isStunned || action->isUsefulWhenStunned())
+                if ((!isStunned || action->isUsefulWhenStunned()) && DungeonRun::AllowAction(ai, action))
                 {
                     auto pmo2 = sPerformanceMonitor.start(PERF_MON_ACTION, "isUseful", ai);
                     isUseful = action->isUseful();
@@ -499,7 +500,7 @@ ActionResult Engine::ExecuteAction(const std::string& name, Event& event)
         if (action)
         {
             auto pmo2 = sPerformanceMonitor.start(PERF_MON_ACTION, "isUseful", ai);
-            bool isUseful = action->isUseful();
+            bool isUseful = DungeonRun::AllowAction(ai, action) && action->isUseful();
             pmo2.reset();
             
             if (isUseful)

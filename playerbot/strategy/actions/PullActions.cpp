@@ -3,6 +3,7 @@
 #include "playerbot/strategy/generic/PullStrategy.h"
 #include "playerbot/strategy/values/AttackersValue.h"
 #include "PullActions.h"
+#include "playerbot/DungeonRun.h"
 #include "playerbot/strategy/values/PositionValue.h"
 
 using namespace ai;
@@ -114,6 +115,9 @@ bool PullRequestAction::Execute(Event& event)
         ai->TellPlayerNoFacing(requester, "You have no target");
         return false;
     }
+
+    if (!DungeonRun::AllowPull(ai, target))
+        return false;
 
     const float maxPullDistance = sPlayerbotAIConfig.reactDistance * 3;
     const float distanceToPullTarget = target->GetDistance(ai->GetBot());

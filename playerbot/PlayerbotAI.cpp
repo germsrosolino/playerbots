@@ -18,6 +18,7 @@
 #include "LootObjectStack.h"
 #include "playerbot/PlayerbotAIConfig.h"
 #include "PlayerbotAI.h"
+#include "DungeonRun.h"
 #include "playerbot/PlayerbotFactory.h"
 #include "PlayerbotSecurity.h"
 #include "Groups/Group.h"
@@ -1664,6 +1665,7 @@ void PlayerbotAI::UpdateAIInternal(uint32 elapsed, bool minimal)
     masterIncomingPacketHandlers.Handle(helper);
     masterOutgoingPacketHandlers.Handle(helper);
 
+    DungeonRun::Update(this);
 	DoNextAction(minimal);
     LogKillEvents();
 }
@@ -2028,6 +2030,10 @@ void PlayerbotAI::HandleCommand(uint32 type, const std::string& text, Player& fr
 
     if (!IsAllowedCommand(filtered) && !GetSecurity()->CheckLevelFor(PlayerbotSecurityLevel::PLAYERBOT_SECURITY_ALLOW_ALL, type != CHAT_MSG_WHISPER, &fromPlayer))
         return;
+
+    if (DungeonRun::HandleCommand(this, fromPlayer, filtered))
+        return;
+    DungeonRun::ManualOrder(this, fromPlayer, filtered);
 
     if (type == CHAT_MSG_RAID_WARNING && filtered.find(bot->GetName()) != std::string::npos && filtered.find("award") == std::string::npos)
     {
@@ -2709,7 +2715,7 @@ void PlayerbotAI::DoNextAction(bool min)
 
     if (minimal)
     {
-        if (!MovementAction::MinimalMove(this) && !bot->isAFK() && !bot->InBattleGround() && !HasRealPlayerMaster())
+        if (!DungeonRun::ControlsMovement(this) && !MovementAction::MinimalMove(this) && !bot->isAFK() && !bot->InBattleGround() && !HasRealPlayerMaster())
             bot->ToggleAFK();
 
         SetAIInternalUpdateDelay(sPlayerbotAIConfig.passiveDelay);
@@ -5299,6 +5305,8 @@ bool PlayerbotAI::CastSpell(uint32 spellId, Unit* target, Item* itemTarget, bool
     if (!target)
         target = bot;
 
+    if (!DungeonRun::AllowSpell(this, spellId, target)) return false;
+
     if (target == bot && IsDrivingVehicle(bot) && IsTeleportSpell(spellId))
     {
         DetachFromVehicle(bot);
@@ -5689,6 +5697,8 @@ bool PlayerbotAI::CastSpell(uint32 spellId, float x, float y, float z, Item* ite
 {
     if (!spellId)
         return false;
+    const WorldPosition ground(bot->GetMapId(), x, y, z);
+    if (!DungeonRun::AllowSpell(this, spellId, nullptr, &ground)) return false;
 
     Pet* pet = bot->GetPet();
     if (pet && pet->HasSpell(spellId))
@@ -5839,6 +5849,7 @@ bool PlayerbotAI::CastSpell(uint32 spellId, float x, float y, float z, Item* ite
 
 bool PlayerbotAI::CastPetSpell(uint32 spellId, Unit* target)
 {
+    if (!DungeonRun::AllowSpell(this, spellId, target)) return false;
     Pet* pet = bot->GetPet();
     if (pet && spellId && pet->HasSpell(spellId))
     {

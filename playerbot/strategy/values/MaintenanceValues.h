@@ -1,4 +1,5 @@
 #pragma once
+#include "playerbot/DungeonRun.h"
 #include "playerbot/strategy/Value.h"
 #include "ItemUsageValue.h"
 #include "BudgetValues.h"
@@ -160,6 +161,8 @@ namespace ai
         ShouldDrinkValue(PlayerbotAI* ai) : BoolCalculatedValue(ai, "should drink", 2) {}
         virtual bool Calculate() override
         {
+            if (DungeonRun::NeedsHealerDrink(ai)) return true;
+
             if (!bot->HasMana())
                 return false;
 

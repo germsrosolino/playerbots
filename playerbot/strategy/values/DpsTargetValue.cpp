@@ -3,12 +3,15 @@
 #include "DpsTargetValue.h"
 #include "LeastHpTargetValue.h"
 #include "RtiValue.h"
+#include "playerbot/DungeonRun.h"
 
 using namespace ai;
 
 
 ObjectGuid DpsTargetValue::Calculate()
 {
+    ObjectGuid dungeonAssist = DungeonRun::AssistTarget(ai);
+    if (dungeonAssist) return dungeonAssist;
     ObjectGuid ordered = CombatOrderTargetValue::FindTarget(ai, false);
     if (ordered) return ordered;
 

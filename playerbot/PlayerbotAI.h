@@ -12,6 +12,7 @@
 #include <stack>
 #include <deque>
 #include <functional>
+#include <memory>
 #include "strategy/IterateItemsMask.h"
 #include "RandomPlayerbotMgr.h"
 
@@ -19,6 +20,7 @@ class Player;
 class PlayerbotMgr;
 class ChatHandler;
 class Group;
+class DungeonRun;
 
 using namespace ai;
 
@@ -430,6 +432,8 @@ public:
 
     void HandleCommands();
 private:
+    // Transient, never persisted in the bot strategy DB.
+    std::shared_ptr<DungeonRun> dungeonRun;
     void UpdateAIInternal(uint32 elapsed, bool minimal = false) override;
 public:    
     static std::string BotStateToString(BotState state);
@@ -679,6 +683,8 @@ private:
     bool IsTellAllowed(Player* player, PlayerbotSecurityLevel securityLevel = PlayerbotSecurityLevel::PLAYERBOT_SECURITY_ALLOW_ALL);
 
 public:
+    std::shared_ptr<DungeonRun> GetDungeonRun() const { return dungeonRun; }
+    void SetDungeonRun(std::shared_ptr<DungeonRun> run) { dungeonRun = std::move(run); }
 	Player* GetBot() { return bot; }
     Player* GetMaster() { return master; }
 
