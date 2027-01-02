@@ -3694,12 +3694,8 @@ bool RandomPlayerbotMgr::HandlePlayerbotConsoleCommand(ChatHandler* handler, cha
         return false;
     }
 
-    bool isRA = false;
-    
-    if (handler->GetSession()) //Client command
-        isRA = true;
-    else if (static_cast<CliHandler*>(handler) && static_cast<CliHandler*>(handler)->GetAccountId()) //RA call with account.
-        isRA = true;
+    auto* cli = dynamic_cast<CliHandler*>(handler);
+    bool isRA = handler->GetSession() || (cli && cli->GetAccountId());
 
     if (!args || !*args)
     {
@@ -3720,6 +3716,44 @@ bool RandomPlayerbotMgr::HandlePlayerbotConsoleCommand(ChatHandler* handler, cha
     }
 
     std::string cmd = args;
+
+
+    // A memory-reclamation experiment requires an exact, separately
+    // permission-checked command, not the legacy prefix dispatcher below.
+    if (cmd == "mem trim" || cmd == "mem trim status")
+    {
+        AccountTypes security = SEC_PLAYER;
+        uint32 accountId = 0;
+        if (auto* session = handler->GetSession())
+        {
+            security = session->GetSecurity();
+            accountId = session->GetAccountId();
+        }
+        else if (cli)
+        {
+            security = cli->GetAccessLevel();
+            accountId = cli->GetAccountId();
+        }
+
+        if (security < SEC_GAMEMASTER)
+        {
+            handler->SendSysMessage("Allocator trim requires GM access.");
+            return true;
+        }
+
+        std::list<std::string> messages;
+        if (cmd == "mem trim status")
+            messages = sMemoryMonitor.AllocatorTrimStatus();
+        else
+            messages.push_back(sMemoryMonitor.RequestAllocatorTrim(accountId));
+        for (const auto& msg : messages)
+        {
+            sLog.outString("%s", msg.c_str());
+            if (isRA)
+                handler->SendSysMessage(msg.c_str());
+        }
+        return true;
+    }
 
     std::map<std::string, ConsoleCommandHandler> handlers;
     handlers["help"] = &RandomPlayerbotMgr::HandleHelp;
@@ -5137,6 +5171,7 @@ std::unordered_map<std::string, std::string> RandomPlayerbotMgr::GetCommandTexts
         {"reset", "Reset all random bots and clear event cache.\nUsage: reset"},
         {"diff", "Show server performance metrics.\nUsage: diff [player_diff] [empty_diff]"},
         {"stats", "Print bot statistics.\nUsage: stats"},
+        {"mem", "Show memory diagnostics.\nUsage: mem | mem trim (manual GM only) | mem trim status"},
         {"sample", "Show a compact row for the first N bots.\nUsage: sample [N] [filter]"},
         {"find", "Show a compact row for every bot matching a filter.\nUsage: find [filter] [N]"},
         {"history", "Set per-bot action history size (0 = off).\nUsage: history <off|on|N> | history <botname> <off|on|N>"},

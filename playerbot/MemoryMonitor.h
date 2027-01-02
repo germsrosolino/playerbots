@@ -59,6 +59,9 @@ class MemoryMonitor
         void LogCount(std::string filename);
         void SampleDiagnostics();
         std::list<std::string> HealthSummary() const;
+        // Callers must authenticate a GM before requesting a trim.
+        std::string RequestAllocatorTrim(uint32_t accountId);
+        std::list<std::string> AllocatorTrimStatus() const;
 	private:
         void BrowseTo(FILE* file);
         void LogHealth(std::string const& filename);

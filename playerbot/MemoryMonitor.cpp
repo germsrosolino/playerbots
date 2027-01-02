@@ -1,5 +1,6 @@
 #include "MemoryMonitor.h"
 #include "LinuxMemorySample.h"
+#include "LinuxAllocatorWorker.h"
 #if __has_include("Diagnostics/RealmMemoryLedger.h")
 #include "Diagnostics/RealmMemoryLedger.h"
 #define REALM_MEMORY_LEDGER_AVAILABLE 1
@@ -109,14 +110,44 @@ void MemoryMonitor::SampleDiagnostics()
             sConfig.GetIntDefault("Playerbots.AllocWatchSampleRate", 256));
 }
 
+namespace
+{
+    // Static lifetime with a joined worker at shutdown. Work items carry only
+    // immutable paths and scalar metadata, never server or player references.
+    ai::AllocatorWorker& AllocatorDiagnostics()
+    {
+        static ai::AllocatorWorker worker;
+        return worker;
+    }
+
+    int AllocatorCounterInterval()
+    {
+        return sConfig.GetIntDefault("Playerbots.AllocatorSampleIntervalSec", 600);
+    }
+
+    int AllocatorXmlInterval()
+    {
+        return sConfig.GetIntDefault("Playerbots.AllocatorSnapshotIntervalSec", 600);
+    }
+
+    ai::AllocatorView AllocatorReading(const ai::AllocatorStatus& status, int interval)
+    {
+        return ai::GetAllocatorView(status.reading, interval,
+            ai::LinuxMemorySample::SupportsAllocatorCounters(), ai::AllocatorClock::now());
+    }
+}
+
 std::list<std::string> MemoryMonitor::HealthSummary() const
 {
     std::list<std::string> messages;
 #if defined(__linux__)
-    const auto heap = ai::LinuxMemorySample::Read();
+    const auto process = ai::LinuxMemorySample::ReadProcess();
+    const auto status = AllocatorDiagnostics().Status();
+    const auto reading = AllocatorReading(status, AllocatorCounterInterval());
+    const auto& heap = reading.heap;
     std::ostringstream out;
-    out << "mem linux KiB: rss=" << heap.rssKiB << " anon=" << heap.anonKiB
-        << " file=" << heap.fileKiB << " swap=" << heap.swapKiB;
+    out << "mem linux KiB: rss=" << process.rssKiB << " anon=" << process.anonKiB
+        << " file=" << process.fileKiB << " swap=" << process.swapKiB;
     messages.push_back(out.str());
 
     out.str("");
@@ -130,6 +161,20 @@ std::list<std::string> MemoryMonitor::HealthSummary() const
         << " fastbinChunks=" << heap.heapFastbinChunks << " fastbinBytes=" << heap.heapFastbinBytes
         << " mainTopBytes=" << heap.heapMainTopBytes << " mmapRegions=" << heap.heapMmapRegions
         << " sampleUs=" << heap.heapSampleUs;
+    messages.push_back(out.str());
+
+    out.str("");
+    out << "mem allocator sample: status=" << reading.status
+        << " source=" << reading.source << " unix_s=" << reading.unixSeconds
+        << " ageMs=" << reading.ageMs << " worker=" << ai::AllocatorJobName(status.activeJob);
+    messages.push_back(out.str());
+
+    out.str("");
+    const char* xml = !ai::LinuxMemorySample::SupportsAllocatorSnapshot() ? "unsupported" :
+        AllocatorXmlInterval() <= 0 ? "disabled" :
+        status.snapshotUnixSeconds < 0 ? "waiting" :
+        status.snapshotWritten ? "ok" : "failed";
+    out << "mem allocator XML: status=" << xml << " unix_s=" << status.snapshotUnixSeconds;
     messages.push_back(out.str());
 #endif
 #if defined(REALM_MEMORY_LEDGER_AVAILABLE)
@@ -149,12 +194,30 @@ void MemoryMonitor::LogHealth(std::string const& filename)
     // Invoked on the random-bot manager update path, not per bot.
     static auto nextSample = std::chrono::steady_clock::time_point::min();
     static bool headerWritten = false;
+    static ai::AllocatorSchedule allocatorSchedule;
     const auto now = std::chrono::steady_clock::now();
     if (now < nextSample)
         return;
     nextSample = now + std::chrono::seconds(60);
 
-    const auto heap = ai::LinuxMemorySample::Read();
+    const int counterInterval = AllocatorCounterInterval();
+    const auto due = allocatorSchedule.Due(now, counterInterval, AllocatorXmlInterval(),
+        ai::LinuxMemorySample::SupportsAllocatorCounters(), ai::LinuxMemorySample::SupportsAllocatorSnapshot());
+    if (due.Any())
+    {
+        const auto queued = AllocatorDiagnostics().QueueSample(due,
+            sConfig.GetStringDefault("LogsDir") + "/memory-allocator.log", GetApplicationStartTime());
+        if (queued == ai::AllocatorQueueResult::Queued)
+            allocatorSchedule.OnQueued(now, due);
+        else if (queued == ai::AllocatorQueueResult::StartFailed)
+            sLog.outError("Allocator telemetry: cannot start worker");
+    }
+
+    // Keep fresh RSS/core counts at one-minute cadence. Allocator columns are
+    // read from the completed worker result, never from mallinfo2 on this thread.
+    const auto process = ai::LinuxMemorySample::ReadProcess();
+    const auto reading = AllocatorReading(AllocatorDiagnostics().Status(), counterInterval);
+    const auto& heap = reading.heap;
     int64_t tiles = -1, tileBytes = -1, noTerrainTiles = -1, noTerrainBytes = -1, terrainGrids = -1;
 #if defined(REALM_MEMORY_LEDGER_AVAILABLE)
     const auto snapshot = RealmMemory::Tiles().Snapshot();
@@ -173,20 +236,20 @@ void MemoryMonitor::LogHealth(std::string const& filename)
 
     std::ostringstream row;
     if (!headerWritten)
-        row << "unix_s,uptime_ms,onlinebots,rss_kib,anon_kib,file_kib,swap_kib,heap_arena_bytes,heap_used_bytes,heap_free_bytes,heap_mmap_bytes,mmap_tiles,mmap_tile_bytes,mmap_no_terrain_tiles,mmap_no_terrain_bytes,terrain_grids,creature_generic,creature_pet,creature_totem,creature_temp_summon,gameobject,gridmap,heap_free_chunks,heap_fastbin_chunks,heap_fastbin_bytes,heap_main_top_bytes,heap_mmap_regions,heap_sample_us\n";
+        row << "unix_s,uptime_ms,onlinebots,rss_kib,anon_kib,file_kib,swap_kib,heap_arena_bytes,heap_used_bytes,heap_free_bytes,heap_mmap_bytes,mmap_tiles,mmap_tile_bytes,mmap_no_terrain_tiles,mmap_no_terrain_bytes,terrain_grids,creature_generic,creature_pet,creature_totem,creature_temp_summon,gameobject,gridmap,heap_free_chunks,heap_fastbin_chunks,heap_fastbin_bytes,heap_main_top_bytes,heap_mmap_regions,heap_sample_us,heap_sample_unix_s,heap_sample_age_ms,heap_sample_status,heap_sample_source\n";
 
-    row << std::chrono::duration_cast<std::chrono::seconds>(
-               std::chrono::system_clock::now().time_since_epoch()).count()
+    row << ai::AllocatorUnixSeconds()
         << ',' << std::chrono::duration_cast<std::chrono::milliseconds>(
                now.time_since_epoch() - GetApplicationStartTime().time_since_epoch()).count()
         << ',' << sRandomPlayerbotMgr.GetPlayerbotsAmount()
-        << ',' << heap.rssKiB << ',' << heap.anonKiB << ',' << heap.fileKiB << ',' << heap.swapKiB
+        << ',' << process.rssKiB << ',' << process.anonKiB << ',' << process.fileKiB << ',' << process.swapKiB
         << ',' << heap.heapArenaBytes << ',' << heap.heapUsedBytes << ',' << heap.heapFreeBytes << ',' << heap.heapMmapBytes
         << ',' << tiles << ',' << tileBytes << ',' << noTerrainTiles << ',' << noTerrainBytes << ',' << terrainGrids;
     for (int i = 0; i < OBJECT_COUNTER_COUNT; ++i)
         row << ',' << GetCount(static_cast<ObjectCounterType>(i));
     row << ',' << heap.heapFreeChunks << ',' << heap.heapFastbinChunks << ',' << heap.heapFastbinBytes
-        << ',' << heap.heapMainTopBytes << ',' << heap.heapMmapRegions << ',' << heap.heapSampleUs << '\n';
+        << ',' << heap.heapMainTopBytes << ',' << heap.heapMmapRegions << ',' << heap.heapSampleUs
+        << ',' << reading.unixSeconds << ',' << reading.ageMs << ',' << reading.status << ',' << reading.source << '\n';
 
     const bool written = std::fputs(row.str().c_str(), file) >= 0;
     const bool closed = std::fclose(file) == 0;
@@ -194,37 +257,92 @@ void MemoryMonitor::LogHealth(std::string const& filename)
         headerWritten = true;
     else
         sLog.outError("Memory health telemetry: failed writing %s", filename.c_str());
-
-    // Keep slow allocator/bin enumeration separate from the one-minute CSV census.
-    // No trim, reclamation, allocation tracing or allocator policy changes.
-    const int snapshotInterval = sConfig.GetIntDefault("Playerbots.AllocatorSnapshotIntervalSec", 600);
-    if (snapshotInterval > 0 && ai::LinuxMemorySample::SupportsAllocatorSnapshot())
-    {
-        static auto nextAllocatorSnapshot = std::chrono::steady_clock::time_point::min();
-        static bool allocatorLogStarted = false;
-        if (now >= nextAllocatorSnapshot)
-        {
-            nextAllocatorSnapshot = now + std::chrono::seconds(std::max(60, snapshotInterval));
-            const std::string snapshotFile = sConfig.GetStringDefault("LogsDir") + "/memory-allocator.log";
-            if (FILE* allocatorFile = std::fopen(snapshotFile.c_str(), allocatorLogStarted ? "a" : "w"))
-            {
-                allocatorLogStarted = true;
-                const bool snapshotWritten = ai::LinuxMemorySample::WriteAllocatorSnapshot(allocatorFile,
-                    std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::system_clock::now().time_since_epoch()).count(),
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                        now.time_since_epoch() - GetApplicationStartTime().time_since_epoch()).count());
-                const bool snapshotClosed = std::fclose(allocatorFile) == 0;
-                if (!snapshotWritten || !snapshotClosed)
-                    sLog.outError("Allocator telemetry: failed writing %s", snapshotFile.c_str());
-            }
-            else
-                sLog.outError("Allocator telemetry: cannot open %s", snapshotFile.c_str());
-        }
-    }
 #else
     (void)filename;
 #endif
+}
+
+std::string MemoryMonitor::RequestAllocatorTrim(uint32_t accountId)
+{
+    if (!sConfig.GetBoolDefault("Playerbots.AllocatorTrimEnabled", true))
+        return "Allocator trim disabled by server config.";
+
+    const auto queued = AllocatorDiagnostics().QueueTrim(
+        sConfig.GetStringDefault("LogsDir") + "/memory-trim.log", accountId, GetApplicationStartTime());
+    switch (queued)
+    {
+        case ai::AllocatorQueueResult::Queued:
+            return "Manual allocator trim queued; it may stall allocator users. Check '.rndbot mem trim status' and memory-trim.log.";
+        case ai::AllocatorQueueResult::Busy:
+            return "Allocator worker busy; trim NOT queued. Retry when idle.";
+        case ai::AllocatorQueueResult::Unsupported:
+            return "Allocator trim unsupported on this build (requires Linux glibc >= 2.33).";
+        case ai::AllocatorQueueResult::StartFailed:
+            return "Allocator trim NOT queued: worker failed to start.";
+        default:
+            return "Allocator trim NOT queued: worker shutting down.";
+    }
+}
+
+std::list<std::string> MemoryMonitor::AllocatorTrimStatus() const
+{
+    std::list<std::string> messages;
+    const auto status = AllocatorDiagnostics().Status();
+    if (!ai::LinuxMemorySample::SupportsTrim())
+        return {"Allocator trim unsupported on this build (requires Linux glibc >= 2.33)."};
+
+    std::ostringstream out;
+    out << "allocator worker=" << ai::AllocatorJobName(status.activeJob);
+    if (!sConfig.GetBoolDefault("Playerbots.AllocatorTrimEnabled", true))
+        out << " (manual trim disabled)";
+    messages.push_back(out.str());
+    const auto& report = status.trim;
+    if (report.outcome == ai::AllocatorTrimReport::Outcome::None)
+    {
+        messages.push_back("No completed manual trim request this process.");
+        return messages;
+    }
+
+    out.str("");
+    out << "last trim: unix_s=" << report.unixSeconds << " account=" << report.accountId;
+    switch (report.outcome)
+    {
+        case ai::AllocatorTrimReport::Outcome::LogUnavailable:
+            out << " aborted (memory-trim.log not writable; no trim performed)";
+            break;
+        case ai::AllocatorTrimReport::Outcome::BeforeUnavailable:
+            out << " aborted (pre-trim readings unavailable; no trim performed)";
+            break;
+        default:
+            out << " result=" << report.result << " trimUs=" << report.trimUs
+                << " totalUs=" << report.totalUs;
+            break;
+    }
+    out << " log=" << (report.logWritten ? "ok" : "failed");
+    messages.push_back(out.str());
+    if (report.outcome != ai::AllocatorTrimReport::Outcome::Complete)
+        return messages;
+
+    const auto& before = report.beforeProcess;
+    const auto& after = report.afterProcess;
+    out.str("");
+    out << "trim RSS KiB: " << before.rssKiB << " -> " << after.rssKiB;
+    if (before.rssKiB >= 0 && after.rssKiB >= 0)
+        out << " observed drop=" << before.rssKiB - after.rssKiB;
+    out << " anon=" << before.anonKiB << " -> " << after.anonKiB;
+    messages.push_back(out.str());
+
+    out.str("");
+    out << "trim heap arena bytes: " << report.beforeHeap.heapArenaBytes
+        << " -> " << report.afterHeap.heapArenaBytes;
+    messages.push_back(out.str());
+
+    out.str("");
+    out << "trim heap used/free bytes: " << report.beforeHeap.heapUsedBytes
+        << "/" << report.beforeHeap.heapFreeBytes << " -> " << report.afterHeap.heapUsedBytes
+        << "/" << report.afterHeap.heapFreeBytes;
+    messages.push_back(out.str());
+    return messages;
 }
 
 void MemoryMonitor::Print()

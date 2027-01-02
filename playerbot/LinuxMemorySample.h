@@ -56,7 +56,9 @@ namespace ai
             return false;
         }
 
-        static LinuxMemorySample Read()
+        // Reading /proc is cheap and must never acquire allocator arena locks
+        // through mallinfo2/malloc_info on the world update path.
+        static LinuxMemorySample ReadProcess()
         {
             LinuxMemorySample sample;
 #if defined(__linux__)
@@ -77,7 +79,25 @@ namespace ai
                 }
                 std::fclose(file);
             }
-#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#endif
+            return sample;
+        }
+
+        static constexpr bool SupportsAllocatorCounters()
+        {
+#if defined(__linux__) && defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 33)
+            return true;
+#endif
+#endif
+            return false;
+        }
+
+        // These calls are for the single allocator worker only.
+        static LinuxMemorySample ReadAllocator()
+        {
+            LinuxMemorySample sample;
+#if defined(__linux__) && defined(__GLIBC__) && defined(__GLIBC_PREREQ)
 #if __GLIBC_PREREQ(2, 33)
             // mallinfo() uses 32-bit fields; it silently overflows on this realm.
             const auto start = std::chrono::steady_clock::now();
@@ -95,8 +115,20 @@ namespace ai
             sample.heapMmapRegions = heap.hblks;
 #endif
 #endif
-#endif
             return sample;
+        }
+
+        static constexpr bool SupportsTrim() { return SupportsAllocatorCounters(); }
+
+        // Only reachable via the explicit GM trim request; never a periodic job.
+        static int TrimAllocator()
+        {
+#if defined(__linux__) && defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 33)
+            return malloc_trim(0);
+#endif
+#endif
+            return -1;
         }
     };
 }

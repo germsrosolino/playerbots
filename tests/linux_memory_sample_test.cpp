@@ -6,10 +6,13 @@
 
 int main()
 {
-    const auto s = ai::LinuxMemorySample::Read();
+    const auto process = ai::LinuxMemorySample::ReadProcess();
+    const auto s = ai::LinuxMemorySample::ReadAllocator();
+    assert(process.heapSampleUs == -1 && process.heapArenaBytes == -1);
+    assert(s.rssKiB == -1);
 #if defined(__linux__)
-    assert(s.rssKiB > 0);
-    assert(s.anonKiB >= 0 && s.fileKiB >= 0 && s.swapKiB >= 0);
+    assert(process.rssKiB > 0);
+    assert(process.anonKiB >= 0 && process.fileKiB >= 0 && process.swapKiB >= 0);
 #if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
 #if __GLIBC_PREREQ(2, 33)
     assert(s.heapArenaBytes >= 0 && s.heapUsedBytes >= 0);
@@ -20,7 +23,7 @@ int main()
 #endif
 #endif
 #else
-    assert(s.rssKiB == -1);
+    assert(process.rssKiB == -1);
 #endif
     if (ai::LinuxMemorySample::SupportsAllocatorSnapshot())
     {
@@ -58,8 +61,12 @@ int main()
     else
     {
         assert(!ai::LinuxMemorySample::WriteAllocatorSnapshot(nullptr, 0, 0));
+    }
+    if (!ai::LinuxMemorySample::SupportsAllocatorCounters())
+    {
         assert(s.heapFreeChunks == -1 && s.heapFastbinChunks == -1);
         assert(s.heapFastbinBytes == -1 && s.heapMainTopBytes == -1);
         assert(s.heapMmapRegions == -1 && s.heapSampleUs == -1);
+        assert(!ai::LinuxMemorySample::SupportsTrim());
     }
 }
