@@ -1,4 +1,4 @@
-# Realm memory diagnostics (phase 1)
+# Realm memory diagnostics (phases 1 and 2)
 
 Pair this Playerbots branch with the Classic core feature/memory-stability-diagnostics branch.
 The two branches start from the currently deployed revisions; they do not include the
@@ -26,6 +26,37 @@ experimental autonomous dungeon behavior.
   containers during a sample. Counters are process lifetime object counts, not
   just entities visible to the player.
 
+## Allocator detail (phase 2)
+
+The existing CSV columns retain their order. Six columns are appended to
+`memory-health.csv` and exposed in `.rndbot mem`:
+
+- `heap_free_chunks`: allocator-reported ordinary free chunks (`ordblks`).
+- `heap_fastbin_chunks` and `heap_fastbin_bytes`: fastbin count and bytes
+  (`smblks` and `fsmblks`); these are part of allocator free space, not extra
+  bytes to add to the total.
+- `heap_main_top_bytes`: glibc `keepcost`, main-arena top-chunk estimate.
+  It is not the amount that a trim would release across all arenas.
+- `heap_mmap_regions`: number of separately mmapped allocator regions (`hblks`).
+- `heap_sample_us`: wall-clock duration of the mallinfo2 call, in microseconds.
+
+On glibc Linux, `memory-allocator.log` contains a timestamped `malloc_info(0)`
+XML fragment per sample, with per-arena bin ranges/counts/sizes, system bytes,
+and address-space/heap totals, plus a footer containing return code and capture
+duration in microseconds. Each fragment is a distinct XML document, framed by
+comments for `unix_s`, `uptime_ms`, `result` and `duration_us`.
+Archive this file before restarting, as for memory-health.csv.
+
+The first snapshot is taken with the first health sample, then at approximately
+ten-minute intervals. Set `Playerbots.AllocatorSnapshotIntervalSec = 0` in
+the server config (mangosd.conf) to disable this additional capture on restart;
+positive custom intervals have a 60-second minimum and are checked at the
+one-minute health sampling cadence. Allocator snapshots acquire allocator locks
+and walk free lists; capture time is logged so we can evaluate the cost. They are
+not atomic across arenas or with process RSS, do not account for all thread-local
+caches or page residency, and cannot prove how much memory is reclaimable.
+No allocator tunables, trim calls, background cleanup or eviction are introduced.
+
 ## Validation
 From the core repo:
 ```sh
@@ -36,7 +67,7 @@ g++ -std=c++17 -I src/game tests/mmap_payload_reader_test.cpp -o /tmp/mmap_paylo
 ```
 From the Playerbots repo:
 ```sh
-g++ -std=c++17 -I . tests/linux_memory_sample_test.cpp -o /tmp/linux_memory_sample_test
+g++ -std=c++17 -pthread -I . tests/linux_memory_sample_test.cpp -o /tmp/linux_memory_sample_test
 /tmp/linux_memory_sample_test
 ```
 

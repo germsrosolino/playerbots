@@ -124,6 +124,13 @@ std::list<std::string> MemoryMonitor::HealthSummary() const
         << " used=" << heap.heapUsedBytes << " free=" << heap.heapFreeBytes
         << " mmap=" << heap.heapMmapBytes;
     messages.push_back(out.str());
+
+    out.str("");
+    out << "mem allocator detail: freeChunks=" << heap.heapFreeChunks
+        << " fastbinChunks=" << heap.heapFastbinChunks << " fastbinBytes=" << heap.heapFastbinBytes
+        << " mainTopBytes=" << heap.heapMainTopBytes << " mmapRegions=" << heap.heapMmapRegions
+        << " sampleUs=" << heap.heapSampleUs;
+    messages.push_back(out.str());
 #endif
 #if defined(REALM_MEMORY_LEDGER_AVAILABLE)
     const auto tiles = RealmMemory::Tiles().Snapshot();
@@ -166,7 +173,7 @@ void MemoryMonitor::LogHealth(std::string const& filename)
 
     std::ostringstream row;
     if (!headerWritten)
-        row << "unix_s,uptime_ms,onlinebots,rss_kib,anon_kib,file_kib,swap_kib,heap_arena_bytes,heap_used_bytes,heap_free_bytes,heap_mmap_bytes,mmap_tiles,mmap_tile_bytes,mmap_no_terrain_tiles,mmap_no_terrain_bytes,terrain_grids,creature_generic,creature_pet,creature_totem,creature_temp_summon,gameobject,gridmap\n";
+        row << "unix_s,uptime_ms,onlinebots,rss_kib,anon_kib,file_kib,swap_kib,heap_arena_bytes,heap_used_bytes,heap_free_bytes,heap_mmap_bytes,mmap_tiles,mmap_tile_bytes,mmap_no_terrain_tiles,mmap_no_terrain_bytes,terrain_grids,creature_generic,creature_pet,creature_totem,creature_temp_summon,gameobject,gridmap,heap_free_chunks,heap_fastbin_chunks,heap_fastbin_bytes,heap_main_top_bytes,heap_mmap_regions,heap_sample_us\n";
 
     row << std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch()).count()
@@ -178,7 +185,8 @@ void MemoryMonitor::LogHealth(std::string const& filename)
         << ',' << tiles << ',' << tileBytes << ',' << noTerrainTiles << ',' << noTerrainBytes << ',' << terrainGrids;
     for (int i = 0; i < OBJECT_COUNTER_COUNT; ++i)
         row << ',' << GetCount(static_cast<ObjectCounterType>(i));
-    row << '\n';
+    row << ',' << heap.heapFreeChunks << ',' << heap.heapFastbinChunks << ',' << heap.heapFastbinBytes
+        << ',' << heap.heapMainTopBytes << ',' << heap.heapMmapRegions << ',' << heap.heapSampleUs << '\n';
 
     const bool written = std::fputs(row.str().c_str(), file) >= 0;
     const bool closed = std::fclose(file) == 0;
@@ -186,6 +194,34 @@ void MemoryMonitor::LogHealth(std::string const& filename)
         headerWritten = true;
     else
         sLog.outError("Memory health telemetry: failed writing %s", filename.c_str());
+
+    // Keep slow allocator/bin enumeration separate from the one-minute CSV census.
+    // No trim, reclamation, allocation tracing or allocator policy changes.
+    const int snapshotInterval = sConfig.GetIntDefault("Playerbots.AllocatorSnapshotIntervalSec", 600);
+    if (snapshotInterval > 0 && ai::LinuxMemorySample::SupportsAllocatorSnapshot())
+    {
+        static auto nextAllocatorSnapshot = std::chrono::steady_clock::time_point::min();
+        static bool allocatorLogStarted = false;
+        if (now >= nextAllocatorSnapshot)
+        {
+            nextAllocatorSnapshot = now + std::chrono::seconds(std::max(60, snapshotInterval));
+            const std::string snapshotFile = sConfig.GetStringDefault("LogsDir") + "/memory-allocator.log";
+            if (FILE* allocatorFile = std::fopen(snapshotFile.c_str(), allocatorLogStarted ? "a" : "w"))
+            {
+                allocatorLogStarted = true;
+                const bool snapshotWritten = ai::LinuxMemorySample::WriteAllocatorSnapshot(allocatorFile,
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count(),
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        now.time_since_epoch() - GetApplicationStartTime().time_since_epoch()).count());
+                const bool snapshotClosed = std::fclose(allocatorFile) == 0;
+                if (!snapshotWritten || !snapshotClosed)
+                    sLog.outError("Allocator telemetry: failed writing %s", snapshotFile.c_str());
+            }
+            else
+                sLog.outError("Allocator telemetry: cannot open %s", snapshotFile.c_str());
+        }
+    }
 #else
     (void)filename;
 #endif
