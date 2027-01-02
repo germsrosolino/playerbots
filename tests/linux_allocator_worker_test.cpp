@@ -35,6 +35,8 @@ struct FakeBackend
     static inline bool blocked = true, entered = false;
     static inline std::atomic<int> reads {0}, snapshots {0}, trims {0};
     static inline std::string trimLog;
+    static inline int64_t availableKiB = 100;
+    static int64_t ReadAvailableMemoryKiB() { return availableKiB; }
 
     static constexpr bool SupportsAllocatorCounters() { return true; }
     static constexpr bool SupportsAllocatorSnapshot() { return true; }
@@ -166,6 +168,49 @@ int main(int argc, char** argv)
         assert(status.trim.accountId == 27 && status.trim.trimUs >= 0);
         assert(status.reading.fromTrim);
         assert(ReadFile(trimPath).find("after rss_kib=700") != std::string::npos);
+        // Scheduled trims use fresh worker-side RSS and free heap, not a
+        // potentially stale reading from the periodic diagnostics.
+        AllocatorTrimGuard guard;
+        guard.source = AllocatorTrimSource::Scheduled;
+        guard.slot = 1234;
+        guard.minimumRssKiB = 800;
+        guard.minimumFreeBytes = 1000;
+        assert(worker.QueueTrim(trimPath, 0, start, guard) == AllocatorQueueResult::Queued);
+        status = WaitIdle(worker);
+        assert(status.trim.outcome == AllocatorTrimReport::Outcome::PolicySkipped);
+        assert(std::string(status.trim.skipReason) == "rss_below_threshold");
+        assert(status.lastPostTrimRssKiB == 700 && FakeBackend::trims == 1);
+        guard.minimumRssKiB = 650;
+        guard.minimumFreeBytes = 4000;
+        assert(worker.QueueTrim(trimPath, 0, start, guard) == AllocatorQueueResult::Queued);
+        status = WaitIdle(worker);
+        assert(status.trim.outcome == AllocatorTrimReport::Outcome::PolicySkipped);
+        assert(std::string(status.trim.skipReason) == "free_heap_below_threshold");
+        guard.minimumFreeBytes = 1000;
+        guard.source = AllocatorTrimSource::Emergency;
+        guard.emergencyAvailableKiB = 50;
+        assert(worker.QueueTrim(trimPath, 0, start, guard) == AllocatorQueueResult::Queued);
+        status = WaitIdle(worker);
+        assert(status.trim.outcome == AllocatorTrimReport::Outcome::PolicySkipped);
+        assert(std::string(status.trim.skipReason) == "pressure_cleared_or_unavailable");
+        assert(FakeBackend::trims == 1);
+        guard.emergencyAvailableKiB = 100;
+        assert(worker.QueueTrim(trimPath, 0, start, guard) == AllocatorQueueResult::Queued);
+        status = WaitIdle(worker);
+        assert(status.trim.outcome == AllocatorTrimReport::Outcome::Complete);
+        assert(FakeBackend::trims == 2 && status.trim.guard.source == AllocatorTrimSource::Emergency);
+        auto audit = ReadFile(trimPath);
+        assert(audit.find("source=emergency slot=1234") != std::string::npos);
+        assert(audit.find("trim skipped reason=free_heap_below_threshold") != std::string::npos);
+        assert(status.lastTrimQueued <= status.lastTrimFinished);
+        guard.source = AllocatorTrimSource::Scheduled;
+        guard.slot = 1236;
+        guard.emergencyAvailableKiB = 0;
+        assert(worker.QueueTrim(trimPath, 0, start, guard) == AllocatorQueueResult::Queued);
+        status = WaitIdle(worker);
+        assert(status.trim.outcome == AllocatorTrimReport::Outcome::Complete);
+        assert(FakeBackend::trims == 3 && status.trim.guard.source == AllocatorTrimSource::Scheduled);
+        assert(ReadFile(trimPath).find("source=scheduled slot=1236") != std::string::npos);
     } // destructor joins the worker.
 
     // Exercise the actual libc implementation as well. A successful trim

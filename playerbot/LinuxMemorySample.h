@@ -1,7 +1,9 @@
 #ifndef PLAYERBOT_LINUX_MEMORY_SAMPLE_H
 #define PLAYERBOT_LINUX_MEMORY_SAMPLE_H
 
+#include <algorithm>
 #include <chrono>
+#include <limits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -83,6 +85,62 @@ namespace ai
             return sample;
         }
 
+        // Available memory in the Linux guest, limited by a finite cgroup v2
+        // budget (credit inactive file cache as reclaimable). -1 = unavailable.
+        static int64_t ReadAvailableMemoryKiB()
+        {
+            int64_t available = -1;
+#if defined(__linux__)
+            if (FILE* file = std::fopen("/proc/meminfo", "r"))
+            {
+                char line[256];
+                unsigned long long value;
+                while (std::fgets(line, sizeof(line), file))
+                    if (std::sscanf(line, "MemAvailable: %llu kB", &value) == 1)
+                    {
+                        available = static_cast<int64_t>(value);
+                        break;
+                    }
+                std::fclose(file);
+            }
+            // Docker cgroup v2 mount is rooted in the container's cgroup.
+            // If unavailable or unlimited, retain the guest measurement.
+            const auto readBytes = [](const char* path) -> int64_t
+            {
+                FILE* file = std::fopen(path, "r");
+                if (!file)
+                    return -1;
+                unsigned long long bytes = 0;
+                const bool valid = std::fscanf(file, "%llu", &bytes) == 1 &&
+                    bytes <= static_cast<unsigned long long>(std::numeric_limits<int64_t>::max());
+                std::fclose(file);
+                return valid ? static_cast<int64_t>(bytes) : -1;
+            };
+            const int64_t limit = readBytes("/sys/fs/cgroup/memory.max");
+            const int64_t current = limit >= 0 ? readBytes("/sys/fs/cgroup/memory.current") : -1;
+            if (limit >= 0 && current >= 0)
+            {
+                int64_t inactive = 0;
+                if (FILE* file = std::fopen("/sys/fs/cgroup/memory.stat", "r"))
+                {
+                    char line[256];
+                    unsigned long long value;
+                    while (std::fgets(line, sizeof(line), file))
+                        if (std::sscanf(line, "inactive_file %llu", &value) == 1)
+                        {
+                            if (value <= static_cast<unsigned long long>(current))
+                                inactive = static_cast<int64_t>(value);
+                            break;
+                        }
+                    std::fclose(file);
+                }
+                const int64_t headroom = std::max<int64_t>(0, limit - (current - inactive)) / 1024;
+                available = available < 0 ? headroom : std::min(available, headroom);
+            }
+#endif
+            return available;
+        }
+
         static constexpr bool SupportsAllocatorCounters()
         {
 #if defined(__linux__) && defined(__GLIBC__) && defined(__GLIBC_PREREQ)
@@ -120,7 +178,7 @@ namespace ai
 
         static constexpr bool SupportsTrim() { return SupportsAllocatorCounters(); }
 
-        // Only reachable via the explicit GM trim request; never a periodic job.
+        // Only called by the single allocator worker after measuring and logging.
         static int TrimAllocator()
         {
 #if defined(__linux__) && defined(__GLIBC__) && defined(__GLIBC_PREREQ)

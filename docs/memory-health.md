@@ -1,4 +1,4 @@
-# Realm memory diagnostics (phases 1–3)
+# Realm memory diagnostics (phases 1–4)
 
 Pair this Playerbots branch with the Classic core feature/memory-stability-diagnostics branch.
 The two branches start from the currently deployed revisions; they do not include the
@@ -72,9 +72,10 @@ Optional settings are read through the core `sConfig` (add them to
   one-minute health sampling cadence. Updating them takes effect when the
   scheduler next runs after the settings are loaded. Already-running work is
   allowed to finish.
-- `Playerbots.AllocatorTrimEnabled = 1` permits only the explicit GM command
-  below. Set 0 to prohibit new manual trim requests. It does not schedule any
-  trimming. These are defaults; no configuration change is required.
+- `Playerbots.AllocatorTrimEnabled = 1` is now the master trim switch. Set 0
+  to prohibit new manual and automatic trim requests. The separate phase 4
+  setting below controls only automatic reclamation. In-flight work is allowed
+  to finish. These are defaults; no configuration change is required.
 
 The first 28 CSV columns retain their previous positions. The following four
 are appended:
@@ -107,17 +108,16 @@ of a new process.
 
 ## Explicit memory-reclamation experiment (phase 3)
 
-**No periodic trim, malloc tunables, background reclamation, or cache
-eviction is introduced.** On glibc Linux >= 2.33 with the option above
-enabled, a GM may try a single `malloc_trim(0)` using:
+On glibc Linux >= 2.33 with the master trim switch enabled, a GM may
+request a single explicit `malloc_trim(0)` using:
 
 - `.rndbot mem trim` — queue a single explicit experiment. It is refused
   if either allocator walker or another trim is pending/running. A refused
   request is NOT queued behind it. The command returns immediately, not
   when trimming completes. Use a quiet, out-of-combat moment: allocator
   locks can still stall other game threads.
-- `.rndbot mem trim status` — show busy/idle and the latest completed or
-  aborted experiment, including before/after RSS/anon, heap arena/used/free
+- `.rndbot mem trim status` — show busy/idle and the latest completed, skipped or
+  aborted trim, including before/after RSS/anon, heap arena/used/free
   bytes, trim return code, and elapsed microseconds. The status may show the
   previous result alongside an active job; wait for idle before interpreting
   the latest result.
@@ -127,7 +127,8 @@ enabled, a GM may try a single `malloc_trim(0)` using:
   command.
 
 `memory-trim.log` (in LogsDir) is appended across restarts. The worker records
-the timestamp, uptime, requesting account ID (0 for local console), complete
+the timestamp, uptime, requesting account ID (0 for local console or automatic work), source
+(manual/scheduled/emergency), civil slot and thresholds when applicable, complete
 before/after RSS and allocator counters, libc result, the time spent in the
 trim call (`trim_us`), and the experiment time through the post-trim reads
 (`total_us`). It flushes the measured baseline before invoking trim and
@@ -141,6 +142,87 @@ allocate during the experiment. A lower RSS does not imply that the same
 amount of reusable free heap disappeared. Verify both immediate and
 subsequent RSS, memory pressure and gameplay latency before deciding whether
 any future automatic reclamation is useful.
+
+## Automatic reclamation (phase 4)
+
+Automatic trims reuse the single allocator worker and the same measured,
+flushed audit path. There is no separate allocator worker, cache eviction,
+DB schema change, or change to dungeon/bot behavior.
+
+- At the top of every even-numbered civil hour in America/Chicago, the world
+  thread offers one scheduled trim. The five-second poll (plus world update
+  scheduling) bounds ordinary dispatch latency; no dependence on restart time.
+- A normal trim requires RSS >= 5120 MiB and, after any completed trim, at
+  least 1024 MiB growth above its observed post-trim RSS in this process.
+  At startup there is no post-trim baseline, so the absolute RSS floor applies.
+  Insufficient growth skips the slot, rather than trimming repeatedly.
+- The worker checks fresh RSS and fresh allocator free bytes (minimum 512 MiB)
+  again immediately before trimming. Free bytes alone are not treated as proof
+  of resident or reclaimable memory. A failed guard is audited without a trim.
+- All real human sessions in combat defer a scheduled trim for up to ten
+  minutes from the hour. A busy worker also defers; an expired slot is skipped,
+  not caught up. Combat is checked on the world thread immediately before
+  queueing, not accessed from the worker. Combat can begin after dispatch; this
+  is not a guarantee against any concurrent allocator contention.
+- A 15-minute startup grace prevents trimming during initial cache warmup.
+  The normal minimum cooldown is 90 minutes (allows the next two-hour civil
+  slot even after a short deferral). The cooldown is monotonic, measured from
+  the last accepted/completed attempt including manual or skipped attempts.
+- Emergency trimming can bypass the regular schedule, cooldown and combat
+  gate when Linux available memory is <= 512 MiB, RSS is >= 4096 MiB, and
+  (if a post-trim baseline exists) RSS has regrown by >= 256 MiB. It retains
+  the startup grace, a separate 30-minute cooldown, and the fresh worker
+  RSS/free-memory checks. The worker also rechecks the pressure threshold.
+  Available memory is /proc/meminfo MemAvailable, limited by finite cgroup v2
+  headroom when available (crediting inactive file cache). This is a conservative
+  pressure proxy, not an OOM prediction or a guarantee of reclaimable bytes.
+  No emergency trim on unavailable pressure data.
+- Civil slots use the US Central DST rules in effect since 2007 without
+  modifying global TZ or realm maintenance timing. UTC is also supported.
+  A process starting within an open slot skips that slot. Within the process,
+  a monotonic high-water civil slot prevents repeated hours; the append-only
+  trim audit is read once at startup to restore the highest claimed slot
+  across ordinary restarts. Do not delete the audit during a live slot.
+  No catch-up after clock jumps. If the US DST law changes, update the rule.
+
+All settings go in the core `mangosd.conf`, not `aiplayerbot.conf`, and the
+following are the defaults (automatic reclamation enabled on this branch):
+
+```ini
+Playerbots.AllocatorTrimEnabled = 1
+Playerbots.AllocatorAutoTrimEnabled = 1
+Playerbots.AllocatorAutoTrimHours = 2
+Playerbots.AllocatorAutoTrimCentralTime = 1
+Playerbots.AllocatorAutoTrimWindowMinutes = 10
+Playerbots.AllocatorAutoTrimStartupGraceMinutes = 15
+Playerbots.AllocatorAutoTrimCooldownMinutes = 90
+Playerbots.AllocatorAutoTrimMinRssMiB = 5120
+Playerbots.AllocatorAutoTrimGrowthMiB = 1024
+Playerbots.AllocatorAutoTrimMinFreeMiB = 512
+Playerbots.AllocatorAutoTrimEmergencyAvailableMiB = 512
+Playerbots.AllocatorAutoTrimEmergencyMinRssMiB = 4096
+Playerbots.AllocatorAutoTrimEmergencyGrowthMiB = 256
+Playerbots.AllocatorAutoTrimEmergencyCooldownMinutes = 30
+```
+
+Set AutoTrimEnabled to 0 to keep the manual GM controls but disable all
+automatic work. Set EmergencyAvailableMiB to 0 to disable only the emergency
+override. The hours interval must divide 24 (invalid values default to 2);
+the deferral window is clamped to 1–15 minutes, and startup grace is at least
+that window. Cooldown values are clamped to 1–1440 minutes. Positive RSS,
+growth and free-space thresholds have a minimum of 1 MiB. Configuration is
+read from the core config on the policy check; do not change the clock mode
+during an open slot. Defaults need no config edits.
+
+`memory-trim-policy.log` is append-only and logs the wall timestamp, civil
+slot, decision, current RSS, available memory, post-trim baseline, and combat/
+busy flags. Deferrals are logged on state transitions; expired windows and
+skipped thresholds are recorded. `memory-trim.log` retains the authoritative
+before/after readings, result and execution time for manual and automatic
+attempts, with the source, plus reason when a worker-side guard rejects an
+attempt. Both survive process restarts. `.rndbot mem trim status` shows the
+automatic configuration summary and most recent attempt. `memory-health.csv`
+retains its existing schema and one-minute sampling cadence.
 
 ## Validation
 From the core repo:
@@ -157,6 +239,8 @@ g++ -std=c++17 -pthread -I . tests/linux_memory_sample_test.cpp -o /tmp/linux_me
 g++ -std=c++17 -pthread -I . tests/linux_allocator_worker_test.cpp -o /tmp/linux_allocator_worker_test
 test_dir=$(mktemp -d)
 (/tmp/linux_allocator_worker_test "$test_dir"); rm -rf "$test_dir"
+g++ -std=c++17 -I . tests/auto_allocator_trim_policy_test.cpp -o /tmp/auto_allocator_trim_policy_test
+/tmp/auto_allocator_trim_policy_test
 ```
 
 After the paired server is built, confirm .rndbot mem returns nonzero generic
@@ -170,4 +254,5 @@ enable eviction or call `.rndbot clean map` as part of this experiment.
 
 The core changes harden outer navigation file reads and free buffers on failed
 loads; they are not a comprehensive validator of malformed Detour internals.
-No bot behavior, cache eviction, DB schema or allocator policy is changed.
+No bot behavior, cache eviction or DB schema is changed. Phase 4 adds only
+the guarded allocator maintenance policy above.

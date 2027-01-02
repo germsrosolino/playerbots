@@ -27,6 +27,10 @@
 #include <algorithm>
 
 #include "RandomPlayerbotMgr.h"
+#include "PlayerbotAI.h"
+#include "Entities/Player.h"
+#include "Server/WorldSession.h"
+#include "World/World.h"
 
 void MemoryMonitor::Add(std::string objectType, uint64_t object, int level, std::string stack)
 {
@@ -95,9 +99,12 @@ uint64 MemoryMonitor::GetPrivateUsage() const
 #endif
 }
 
+namespace { void MaybeAutoAllocatorTrim(const std::string& logsDir); }
+
 void MemoryMonitor::SampleDiagnostics()
 {
     std::string logsDir = sConfig.GetStringDefault("LogsDir");
+    MaybeAutoAllocatorTrim(logsDir);
     LogHealth(logsDir + "/" + "memory-health.csv");
 
     sHeapWatch.SampleIfNeeded(logsDir + "/" + "heap.csv",
@@ -128,6 +135,185 @@ namespace
     int AllocatorXmlInterval()
     {
         return sConfig.GetIntDefault("Playerbots.AllocatorSnapshotIntervalSec", 600);
+    }
+
+    bool AutoTrimEnabled()
+    {
+        return sConfig.GetBoolDefault("Playerbots.AllocatorTrimEnabled", true) &&
+            sConfig.GetBoolDefault("Playerbots.AllocatorAutoTrimEnabled", true);
+    }
+
+    ai::AutoAllocatorTrimConfig AutoTrimConfig()
+    {
+        ai::AutoAllocatorTrimConfig cfg;
+        cfg.hours = sConfig.GetIntDefault("Playerbots.AllocatorAutoTrimHours", cfg.hours);
+        cfg.windowMinutes = sConfig.GetIntDefault("Playerbots.AllocatorAutoTrimWindowMinutes", cfg.windowMinutes);
+        cfg.startupGraceMinutes = sConfig.GetIntDefault("Playerbots.AllocatorAutoTrimStartupGraceMinutes", cfg.startupGraceMinutes);
+        cfg.cooldownMinutes = sConfig.GetIntDefault("Playerbots.AllocatorAutoTrimCooldownMinutes", cfg.cooldownMinutes);
+        cfg.emergencyCooldownMinutes = sConfig.GetIntDefault("Playerbots.AllocatorAutoTrimEmergencyCooldownMinutes", cfg.emergencyCooldownMinutes);
+        cfg.minimumRssMiB = sConfig.GetIntDefault("Playerbots.AllocatorAutoTrimMinRssMiB", cfg.minimumRssMiB);
+        cfg.growthMiB = sConfig.GetIntDefault("Playerbots.AllocatorAutoTrimGrowthMiB", cfg.growthMiB);
+        cfg.minimumFreeMiB = sConfig.GetIntDefault("Playerbots.AllocatorAutoTrimMinFreeMiB", cfg.minimumFreeMiB);
+        cfg.emergencyAvailableMiB = sConfig.GetIntDefault("Playerbots.AllocatorAutoTrimEmergencyAvailableMiB", cfg.emergencyAvailableMiB);
+        cfg.emergencyMinRssMiB = sConfig.GetIntDefault("Playerbots.AllocatorAutoTrimEmergencyMinRssMiB", cfg.emergencyMinRssMiB);
+        cfg.emergencyGrowthMiB = sConfig.GetIntDefault("Playerbots.AllocatorAutoTrimEmergencyGrowthMiB", cfg.emergencyGrowthMiB);
+        cfg.centralTime = sConfig.GetBoolDefault("Playerbots.AllocatorAutoTrimCentralTime", cfg.centralTime);
+        cfg.Normalize();
+        return cfg;
+    }
+
+    void LogAutoTrimDecision(const std::string& logsDir, int64_t unixSeconds, int64_t slot,
+        const char* decision, const ai::AutoTrimInputs& input)
+    {
+        const auto path = logsDir + "/memory-trim-policy.log";
+        FILE* file = std::fopen(path.c_str(), "a");
+        if (!file)
+        {
+            sLog.outError("Allocator automatic trim: cannot open %s", path.c_str());
+            return;
+        }
+        const bool written = std::fprintf(file,
+            "unix_s=%lld slot=%lld decision=%s rss_kib=%lld available_kib=%lld post_trim_rss_kib=%lld human_combat=%d worker_busy=%d\n",
+            static_cast<long long>(unixSeconds), static_cast<long long>(slot), decision,
+            static_cast<long long>(input.rssKiB), static_cast<long long>(input.availableKiB),
+            static_cast<long long>(input.postTrimRssKiB), int(input.humanCombat), int(input.workerBusy)) >= 0;
+        const bool closed = std::fclose(file) == 0;
+        if (!written || !closed)
+            sLog.outError("Allocator automatic trim: failed writing %s", path.c_str());
+    }
+
+    // A pre-trim audit record is flushed before glibc can run. Restore the
+    // last claimed civil slot even after a process restart or clock rollback.
+    // The append-only trim audit is read once, before any auto request.
+    int64_t LastAuditedAutoTrimSlot(const std::string& logsDir)
+    {
+        int64_t last = -1;
+        if (FILE* file = std::fopen((logsDir + "/memory-trim.log").c_str(), "r"))
+        {
+            char line[1024];
+            while (std::fgets(line, sizeof(line), file))
+            {
+                if (std::strncmp(line, "trim begin ", 11) != 0)
+                    continue;
+                const char* slot = std::strstr(line, " slot=");
+                long long value = -1;
+                if (slot && std::sscanf(slot, " slot=%lld", &value) == 1)
+                    last = std::max<int64_t>(last, value);
+            }
+            std::fclose(file);
+        }
+        return last;
+    }
+
+    // Called only on the random-bot manager/world update path. Check the
+    // wall-clock boundary within five seconds (plus world dispatch latency);
+    // check emergency pressure once a minute outside a scheduled window.
+    void MaybeAutoAllocatorTrim(const std::string& logsDir)
+    {
+        if (!ai::LinuxMemorySample::SupportsTrim())
+            return;
+        static auto nextCheck = ai::AllocatorClock::time_point::min();
+        static auto nextPressureCheck = ai::AllocatorClock::time_point::min();
+        static ai::AutoAllocatorTrimSlots slots;
+        static bool restored = false;
+        static std::string lastDecision;
+        static int64_t lastDecisionSlot = -1;
+        const auto now = ai::AllocatorClock::now();
+        if (now < nextCheck)
+            return;
+        nextCheck = now + std::chrono::seconds(5);
+        const auto cfg = AutoTrimConfig();
+        if (!restored)
+        {
+            slots.RestoreHandled(LastAuditedAutoTrimSlot(logsDir));
+            restored = true;
+        }
+        const int64_t unixSeconds = ai::AllocatorUnixSeconds();
+        const int64_t slot = slots.Observe(unixSeconds, cfg);
+        const int64_t expired = slots.TakeExpired();
+        if (expired >= 0)
+            LogAutoTrimDecision(logsDir, unixSeconds, expired, "skip_window_expired", {});
+        if (!AutoTrimEnabled())
+        {
+            if (slot >= 0)
+            {
+                LogAutoTrimDecision(logsDir, unixSeconds, slot, "skip_disabled", {});
+                slots.Finish();
+            }
+            return;
+        }
+        if (slot < 0 && now < nextPressureCheck)
+            return;
+        nextPressureCheck = now + std::chrono::seconds(60);
+
+        const auto status = AllocatorDiagnostics().Status();
+        ai::AutoTrimInputs input;
+        input.slot = slot;
+        input.uptimeSeconds = std::chrono::duration_cast<std::chrono::seconds>(now - GetApplicationStartTime()).count();
+        input.rssKiB = ai::LinuxMemorySample::ReadProcess().rssKiB;
+        input.availableKiB = ai::LinuxMemorySample::ReadAvailableMemoryKiB();
+        input.postTrimRssKiB = status.lastPostTrimRssKiB;
+        const auto lastTrim = std::max(status.lastTrimQueued, status.lastTrimFinished);
+        if (lastTrim != ai::AllocatorClock::time_point::min())
+            input.sinceLastQueueSeconds = std::max<int64_t>(0,
+                std::chrono::duration_cast<std::chrono::seconds>(now - lastTrim).count());
+        input.workerBusy = status.activeJob != ai::AllocatorJob::Idle;
+
+        // Session and Player access stays on the world path. Check only when
+        // all cheaper scheduled gates pass (bots have no human client here).
+        auto evaluation = ai::EvaluateAutoTrim(cfg, input);
+        if (evaluation.decision == ai::AutoTrimDecision::QueueScheduled)
+        {
+            sWorld.ExecuteForAllSessions([&input](WorldSession& session)
+            {
+                Player* player = session.GetPlayer();
+                if (player && player->IsInWorld() && player->IsInCombat() &&
+                    (!player->GetPlayerbotAI() || player->GetPlayerbotAI()->IsRealPlayer()))
+                    input.humanCombat = true;
+            });
+            evaluation = ai::EvaluateAutoTrim(cfg, input);
+        }
+
+        const char* reason = ai::AutoTrimDecisionName(evaluation.decision);
+        bool finish = false;
+        switch (evaluation.decision)
+        {
+            case ai::AutoTrimDecision::QueueScheduled:
+            case ai::AutoTrimDecision::QueueEmergency:
+            {
+                const auto queued = AllocatorDiagnostics().QueueTrim(logsDir + "/memory-trim.log",
+                    0, GetApplicationStartTime(), evaluation.guard);
+                if (queued == ai::AllocatorQueueResult::Queued)
+                    finish = true;
+                else if (queued == ai::AllocatorQueueResult::Busy)
+                    reason = "defer_worker_busy";
+                else
+                {
+                    reason = "skip_worker_unavailable";
+                    finish = true;
+                }
+                break;
+            }
+            case ai::AutoTrimDecision::StartupGrace:
+            case ai::AutoTrimDecision::Cooldown:
+            case ai::AutoTrimDecision::InsufficientRss:
+                finish = true;
+                break;
+            case ai::AutoTrimDecision::None:
+                lastDecision.clear();
+                return;
+            default:
+                break; // temporary combat/busy/unavailable readings: retry in window
+        }
+        // Log transitions, not every polling tick throughout a deferral.
+        if (lastDecision != reason || lastDecisionSlot != slot)
+        {
+            LogAutoTrimDecision(logsDir, unixSeconds, slot, reason, input);
+            lastDecision = reason;
+            lastDecisionSlot = slot;
+        }
+        if (finish && slot >= 0)
+            slots.Finish();
     }
 
     ai::AllocatorView GetCachedAllocatorView(const ai::AllocatorStatus& status, int interval)
@@ -294,21 +480,32 @@ std::list<std::string> MemoryMonitor::AllocatorTrimStatus() const
     std::ostringstream out;
     out << "allocator worker=" << ai::AllocatorJobName(status.activeJob);
     if (!sConfig.GetBoolDefault("Playerbots.AllocatorTrimEnabled", true))
-        out << " (manual trim disabled)";
+        out << " (all trimming disabled)";
+    messages.push_back(out.str());
+    const auto cfg = AutoTrimConfig();
+    out.str("");
+    out << "auto trim=" << (AutoTrimEnabled() ? "enabled" : "disabled")
+        << " hours=" << cfg.hours << " TZ=" << (cfg.centralTime ? "America/Chicago" : "UTC")
+        << " growthMiB=" << cfg.growthMiB << " emergencyAvailableMiB=" << cfg.emergencyAvailableMiB
+        << " baselineRssKiB=" << status.lastPostTrimRssKiB;
     messages.push_back(out.str());
     const auto& report = status.trim;
     if (report.outcome == ai::AllocatorTrimReport::Outcome::None)
     {
-        messages.push_back("No completed manual trim request this process.");
+        messages.push_back("No completed trim request this process.");
         return messages;
     }
 
     out.str("");
-    out << "last trim: unix_s=" << report.unixSeconds << " account=" << report.accountId;
+    out << "last trim: unix_s=" << report.unixSeconds << " account=" << report.accountId
+        << " source=" << ai::AllocatorTrimSourceName(report.guard.source);
     switch (report.outcome)
     {
         case ai::AllocatorTrimReport::Outcome::LogUnavailable:
             out << " aborted (memory-trim.log not writable; no trim performed)";
+            break;
+        case ai::AllocatorTrimReport::Outcome::PolicySkipped:
+            out << " skipped (" << report.skipReason << ")";
             break;
         case ai::AllocatorTrimReport::Outcome::BeforeUnavailable:
             out << " aborted (pre-trim readings unavailable; no trim performed)";

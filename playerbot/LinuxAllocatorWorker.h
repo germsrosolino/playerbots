@@ -2,6 +2,7 @@
 #define PLAYERBOT_LINUX_ALLOCATOR_WORKER_H
 
 #include "LinuxMemorySample.h"
+#include "AutoAllocatorTrimPolicy.h"
 #include <algorithm>
 #include <condition_variable>
 #include <mutex>
@@ -76,9 +77,11 @@ namespace ai
 
     struct AllocatorTrimReport
     {
-        enum class Outcome { None, Complete, LogUnavailable, BeforeUnavailable };
+        enum class Outcome { None, Complete, LogUnavailable, BeforeUnavailable, PolicySkipped };
         Outcome outcome = Outcome::None;
         uint32_t accountId = 0;
+        AllocatorTrimGuard guard;
+        const char* skipReason = "none";
         int64_t unixSeconds = -1;
         int result = -1;
         int64_t trimUs = -1, totalUs = -1;
@@ -93,6 +96,9 @@ namespace ai
         int64_t snapshotUnixSeconds = -1;
         bool snapshotWritten = false;
         AllocatorTrimReport trim;
+        int64_t lastPostTrimRssKiB = -1;
+        AllocatorClock::time_point lastTrimQueued = AllocatorClock::time_point::min();
+        AllocatorClock::time_point lastTrimFinished = AllocatorClock::time_point::min();
     };
 
     struct AllocatorSampleDue
@@ -188,7 +194,7 @@ namespace ai
         }
 
         AllocatorQueueResult QueueTrim(std::string logPath, uint32_t accountId,
-            AllocatorClock::time_point applicationStart)
+            AllocatorClock::time_point applicationStart, AllocatorTrimGuard guard = {})
         {
             if (!Backend::SupportsTrim())
                 return AllocatorQueueResult::Unsupported;
@@ -196,6 +202,7 @@ namespace ai
             request.job = AllocatorJob::Trim;
             request.path = std::move(logPath);
             request.accountId = accountId;
+            request.guard = guard;
             request.applicationStart = applicationStart;
             return Queue(std::move(request));
         }
@@ -208,6 +215,7 @@ namespace ai
             std::string path;
             AllocatorClock::time_point applicationStart {};
             uint32_t accountId = 0;
+            AllocatorTrimGuard guard;
         };
 
         static int64_t UptimeMs(AllocatorClock::time_point start)
@@ -238,6 +246,8 @@ namespace ai
                     catch (const std::system_error&) { return AllocatorQueueResult::StartFailed; }
                 }
                 status.activeJob = request.job;
+                if (request.job == AllocatorJob::Trim)
+                    status.lastTrimQueued = AllocatorClock::now();
                 task = std::move(request);
                 pending = true;
             }
@@ -269,6 +279,8 @@ namespace ai
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     result.activeJob = AllocatorJob::Idle;
+                    if (request.job == AllocatorJob::Trim)
+                        result.lastTrimFinished = AllocatorClock::now();
                     status = result;
                 }
             }
@@ -321,12 +333,15 @@ namespace ai
             const auto started = AllocatorClock::now();
             AllocatorTrimReport report;
             report.accountId = request.accountId;
+            report.guard = request.guard;
             report.unixSeconds = AllocatorUnixSeconds();
             // Refuse to run an unlogged/unmeasured experiment. Append across
             // restarts so the audit survives the next memory-health.csv reset.
             FILE* file = std::fopen(request.path.c_str(), "a");
-            if (!file || std::fprintf(file, "trim begin unix_s=%lld uptime_ms=%lld account=%u\n",
-                    LL(report.unixSeconds), LL(UptimeMs(request.applicationStart)), static_cast<unsigned>(request.accountId)) < 0
+            if (!file || std::fprintf(file, "trim begin unix_s=%lld uptime_ms=%lld account=%u source=%s slot=%lld min_rss_kib=%lld min_free_bytes=%lld emergency_available_kib=%lld\n",
+                    LL(report.unixSeconds), LL(UptimeMs(request.applicationStart)), static_cast<unsigned>(request.accountId),
+                    AllocatorTrimSourceName(request.guard.source), LL(request.guard.slot), LL(request.guard.minimumRssKiB),
+                    LL(request.guard.minimumFreeBytes), LL(request.guard.emergencyAvailableKiB)) < 0
                     || std::fflush(file) != 0)
             {
                 if (file)
@@ -364,7 +379,37 @@ namespace ai
                 return;
             }
 
-            // This is the ONLY call to trim. It is never in the periodic job path.
+            // The world thread makes a cheap dispatch decision; verify the
+            // actual pre-trim readings on the worker. A stale free-heap sample
+            // must not trigger an unnecessary trim, and emergency pressure
+            // may have cleared before the request starts.
+            if (request.guard.source != AllocatorTrimSource::Manual)
+            {
+                if (report.beforeProcess.rssKiB < request.guard.minimumRssKiB)
+                    report.skipReason = "rss_below_threshold";
+                else if (report.beforeHeap.heapFreeBytes < request.guard.minimumFreeBytes)
+                    report.skipReason = "free_heap_below_threshold";
+                else if (request.guard.source == AllocatorTrimSource::Emergency)
+                {
+                    const int64_t available = Backend::ReadAvailableMemoryKiB();
+                    if (available < 0 || available > request.guard.emergencyAvailableKiB)
+                        report.skipReason = "pressure_cleared_or_unavailable";
+                }
+
+                if (std::strcmp(report.skipReason, "none") != 0)
+                {
+                    report.outcome = AllocatorTrimReport::Outcome::PolicySkipped;
+                    report.totalUs = ElapsedUs(started);
+                    const bool written = std::fprintf(file, "trim skipped reason=%s total_us=%lld\n",
+                        report.skipReason, LL(report.totalUs)) >= 0 && !std::ferror(file);
+                    const bool closed = std::fclose(file) == 0;
+                    report.logWritten = written && closed;
+                    result.trim = report;
+                    return;
+                }
+            }
+
+            // This is the ONLY call to trim. Periodic telemetry itself never trims.
             const auto trimStart = AllocatorClock::now();
             report.result = Backend::TrimAllocator();
             report.trimUs = ElapsedUs(trimStart);
@@ -372,6 +417,8 @@ namespace ai
             report.afterHeap = Backend::ReadAllocator();
             report.totalUs = ElapsedUs(started);
             report.outcome = AllocatorTrimReport::Outcome::Complete;
+            if (report.afterProcess.rssKiB >= 0)
+                result.lastPostTrimRssKiB = report.afterProcess.rssKiB;
             SetReading(result, report.afterHeap, true);
 
             const bool afterWritten = WriteTrimReading(file, "after", report.afterProcess, report.afterHeap);
