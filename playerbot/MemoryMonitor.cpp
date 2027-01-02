@@ -130,7 +130,7 @@ namespace
         return sConfig.GetIntDefault("Playerbots.AllocatorSnapshotIntervalSec", 600);
     }
 
-    ai::AllocatorView AllocatorReading(const ai::AllocatorStatus& status, int interval)
+    ai::AllocatorView GetCachedAllocatorView(const ai::AllocatorStatus& status, int interval)
     {
         return ai::GetAllocatorView(status.reading, interval,
             ai::LinuxMemorySample::SupportsAllocatorCounters(), ai::AllocatorClock::now());
@@ -143,7 +143,7 @@ std::list<std::string> MemoryMonitor::HealthSummary() const
 #if defined(__linux__)
     const auto process = ai::LinuxMemorySample::ReadProcess();
     const auto status = AllocatorDiagnostics().Status();
-    const auto reading = AllocatorReading(status, AllocatorCounterInterval());
+    const auto reading = GetCachedAllocatorView(status, AllocatorCounterInterval());
     const auto& heap = reading.heap;
     std::ostringstream out;
     out << "mem linux KiB: rss=" << process.rssKiB << " anon=" << process.anonKiB
@@ -216,7 +216,7 @@ void MemoryMonitor::LogHealth(std::string const& filename)
     // Keep fresh RSS/core counts at one-minute cadence. Allocator columns are
     // read from the completed worker result, never from mallinfo2 on this thread.
     const auto process = ai::LinuxMemorySample::ReadProcess();
-    const auto reading = AllocatorReading(AllocatorDiagnostics().Status(), counterInterval);
+    const auto reading = GetCachedAllocatorView(AllocatorDiagnostics().Status(), counterInterval);
     const auto& heap = reading.heap;
     int64_t tiles = -1, tileBytes = -1, noTerrainTiles = -1, noTerrainBytes = -1, terrainGrids = -1;
 #if defined(REALM_MEMORY_LEDGER_AVAILABLE)
